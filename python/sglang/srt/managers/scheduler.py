@@ -5452,6 +5452,13 @@ class Scheduler(
                                     written_tokens=batch.out_cache_loc,
                                 )
                             )
+                        note_forward = getattr(self.tree_cache, "note_forward_launched", None)
+                        if note_forward is not None:
+                            # Recorded on forward_stream: stores of KV this forward
+                            # writes wait for it (FlexKV grid-point stores).
+                            forward_done = self.device_module.Event()
+                            forward_done.record()
+                            note_forward(forward_done)
                         # FIXME(lsyin): maybe move this to forward_batch_generation
                         batch_result.copy_done = self.device_module.Event()
                         if batch_result.delay_sample_func is None:
@@ -5874,6 +5881,11 @@ class Scheduler(
 
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()
+        # After the batch's own results (and their KV sends) are out: deferred
+        # grid-point stores whose forward has completed go now.
+        poll_stores = getattr(self.tree_cache, "poll_deferred_stores", None)
+        if poll_stores is not None:
+            poll_stores()
 
         self._record_step_counters(batch, result)
 

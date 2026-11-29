@@ -173,6 +173,8 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         self._node_lock = threading.Lock()
 
         self._swa_grid_tokens = envs.SGLANG_FLEXKV_SWA_GRID_PAGES.get() * self.page_size
+        self._deferred_grid_stores: list = []
+        self._last_forward_event = None
 
     def reset(self) -> None:
         # FlexKV still owns references to GPU source/destination slots while an
@@ -519,7 +521,37 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         aligned_length = len(fill_ids) // self.page_size * self.page_size
         if aligned_length // grid_tokens == prev_protected_len // grid_tokens:
             return
+        # A chunked request is checkpointed while scheduling its next chunk, so the
+        # forward that writes this chunk's KV may still be running on the forward
+        # stream. The FlexKV D2H is not ordered with it: unfenced, the host tier can
+        # keep pages read before they were written.
+        fence = envs.SGLANG_FLEXKV_GRID_STORE_FENCE.get()
+        if fence == "event":
+            event = self.__dict__.get("_last_forward_event")
+            if event is not None:
+                self._deferred_grid_stores.append((event, req, fill_ids))
+                return
+            fence = "sync"
+        if fence == "sync":
+            torch.cuda.synchronize()
         self._store_prefix(req, fill_ids)
+
+    def note_forward_launched(self, event) -> None:
+        """Scheduler hook: an event recorded on the forward stream after a launch."""
+        self._last_forward_event = event
+
+    def poll_deferred_stores(self) -> None:
+        """Launch the grid-point stores whose forward has finished writing."""
+        pending = self.__dict__.get("_deferred_grid_stores")
+        if not pending:
+            return
+        keep = []
+        for event, req, fill_ids in pending:
+            if event.query():
+                self._store_prefix(req, fill_ids)
+            else:
+                keep.append((event, req, fill_ids))
+        self._deferred_grid_stores = keep
 
     def _store_prefix(self, req: Req, token_ids: Sequence[int]) -> None:
         """Store a page-aligned prefix and its exact SWA/state snapshot."""

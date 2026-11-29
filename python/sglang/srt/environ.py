@@ -782,6 +782,11 @@ class Envs:
     # Radix and sparse KV caches
     # ===================================================================
     SGLANG_FLEXKV_SWA_GRID_PAGES = EnvInt(0)
+    # Grid-point stores run at chunk boundaries while that chunk's forward can still be
+    # in flight under the overlap scheduler; FlexKV copies out of stream, so fence it:
+    # event = defer the store until the forward's event completes (no host stall),
+    # sync = torch.cuda.synchronize() before the store, off = unfenced (old behavior).
+    SGLANG_FLEXKV_GRID_STORE_FENCE = EnvStr("event")
     SGLANG_FLEXKV_PENDING_PREFIX_PROBE = EnvBool(False)
     # Also store a decoding request's KV to FlexKV every N generated tokens
     # (page-aligned), so the store at finish only writes the tail; 0 stores at
