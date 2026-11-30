@@ -65,6 +65,8 @@ class _StoreRequest:
     namespace: Optional[list[str]] = None
     # False: Full KV only, no SWA/state snapshot (mid-decode stores).
     swa: bool = True
+    # Request whose cached block-hash chain the store may reuse.
+    hash_owner: Any = None
 
 
 class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
@@ -237,6 +239,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                 self.page_size,
                 key.extra_key,
                 key.cache_salt,
+                cache_owner=params.req,
             ),
         )
         if hit_length <= 0:
@@ -590,6 +593,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             token_ids=token_ids,
             kv_indices=indices,
             namespace=namespace_kwargs.get("namespace"),
+            hash_owner=req,
         )
         try:
             task_id = self._launch_store(pending)
@@ -656,6 +660,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                         pending.token_ids,
                         self.page_size,
                         *_namespace_parts(pending.namespace),
+                        cache_owner=pending.hash_owner,
                     ),
                 )
 

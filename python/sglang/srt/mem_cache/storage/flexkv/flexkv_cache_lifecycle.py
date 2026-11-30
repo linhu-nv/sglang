@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from array import array
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
@@ -68,23 +69,39 @@ def _block_hash_kwargs(
     page_size: int,
     extra_key=None,
     cache_salt=None,
+    cache_owner=None,
 ) -> dict:
     """``block_hashes`` for a FlexKV that keys blocks by SGLang's page hashes: the
     namespace-seeded SHA-256 page chain of HiCache storage keys, as signed int64,
-    which a router can recompute from request tokens. Empty otherwise."""
+    which a router can recompute from request tokens. Empty otherwise.
+
+    ``cache_owner`` (a request) keeps the last chain: a waiting request is looked
+    up again at every scheduling pass, and page ``i`` of the chain depends only on
+    pages ``<= i``, so a shorter or equal prefix of the same tokens reuses it."""
     if getattr(connector, "wants_caller_block_hashes", False) is not True:
         return {}
     n = len(token_ids) // page_size * page_size
     if n == 0:
         return {"block_hashes": np.empty(0, dtype=np.int64)}
-    pages = get_hash_str(
-        list(token_ids[:n]), storage_namespace_seed(extra_key, cache_salt), page_size
+    ids = token_ids[:n]
+    if not isinstance(ids, array) or ids.typecode != "q":
+        ids = array("q", ids)
+    seed = storage_namespace_seed(extra_key, cache_salt)
+    cached = getattr(cache_owner, "_flexkv_block_hash_chain", None)
+    if (
+        cached is not None
+        and cached[0] == seed
+        and len(cached[1]) >= n
+        and cached[1][:n] == ids
+    ):
+        return {"block_hashes": cached[2][: n // page_size]}
+    pages = get_hash_str(ids, seed, page_size)
+    hashes = np.fromiter(
+        (hash_str_to_int64(h) for h in pages), dtype=np.int64, count=len(pages)
     )
-    return {
-        "block_hashes": np.fromiter(
-            (hash_str_to_int64(h) for h in pages), dtype=np.int64, count=len(pages)
-        )
-    }
+    if cache_owner is not None:
+        cache_owner._flexkv_block_hash_chain = (seed, ids, hashes)
+    return {"block_hashes": hashes}
 
 
 @dataclass
@@ -425,6 +442,7 @@ class FlexKVCacheLifecycleMixin:
             fill_ids[:match_end],
             extra_key=req.extra_key,
             cache_salt=req.cache_salt,
+            hash_owner=req,
         )
 
     def prefetch_from_storage(
@@ -438,6 +456,7 @@ class FlexKVCacheLifecycleMixin:
         matched_prefix_tokens=None,
         extra_key=None,
         cache_salt=None,
+        hash_owner=None,
     ) -> None:
         """Pass the complete token hash chain and the candidate's absolute offset."""
         rid = _request_key(handle)
@@ -453,7 +472,12 @@ class FlexKVCacheLifecycleMixin:
         if len(ids) <= len(prefix):
             return
         hash_kwargs = _block_hash_kwargs(
-            self.flexkv_connector, ids, self.page_size, extra_key, cache_salt
+            self.flexkv_connector,
+            ids,
+            self.page_size,
+            extra_key,
+            cache_salt,
+            cache_owner=hash_owner,
         )
         if getattr(self.flexkv_connector, "_chunked_prefetch", False):
             self.flexkv_connector.prefetch_async(
