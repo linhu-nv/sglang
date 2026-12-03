@@ -177,6 +177,12 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         self._swa_grid_tokens = envs.SGLANG_FLEXKV_SWA_GRID_PAGES.get() * self.page_size
         self._deferred_grid_stores: list = []
         self._last_forward_event = None
+        if self._swa_grid_tokens > 0 and not self._pd_decode:
+            logger.info(
+                "FlexKV grid-point store enabled: swa_grid_tokens=%d fence=%s",
+                self._swa_grid_tokens,
+                envs.SGLANG_FLEXKV_GRID_STORE_FENCE.get(),
+            )
 
     def reset(self) -> None:
         # FlexKV still owns references to GPU source/destination slots while an
@@ -184,6 +190,9 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         # before the inner cache releases the slots.
         self.flexkv_connector.reset()
         self._free_uncommitted_restores()
+        # Deferred grid stores hold tree locks only; the inner reset drops them.
+        if self.__dict__.get("_deferred_grid_stores"):
+            self._deferred_grid_stores.clear()
         self._inner_cache.reset()
         self._load_markers.clear()
         with self._node_lock:
@@ -532,7 +541,17 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         if fence == "event":
             event = self.__dict__.get("_last_forward_event")
             if event is not None:
-                self._deferred_grid_stores.append((event, req, fill_ids))
+                if event.query():
+                    self._store_prefix(req, fill_ids)
+                    return
+                # Resolve and lock the pages now: until the forward is done the
+                # request may release them, and a later match could return pages
+                # of another request whose forward this event does not cover.
+                prepared = self._prepare_prefix_store(req, fill_ids)
+                if prepared is not None:
+                    self.__dict__.setdefault("_deferred_grid_stores", []).append(
+                        (event, prepared)
+                    )
                 return
             fence = "sync"
         if fence == "sync":
@@ -548,24 +567,36 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         pending = self.__dict__.get("_deferred_grid_stores")
         if not pending:
             return
+        ready = []
         keep = []
-        for event, req, fill_ids in pending:
+        for event, prepared in pending:
             if event.query():
-                self._store_prefix(req, fill_ids)
+                ready.append(prepared)
             else:
-                keep.append((event, req, fill_ids))
+                keep.append((event, prepared))
         self._deferred_grid_stores = keep
+        for i, prepared in enumerate(ready):
+            try:
+                self._launch_prepared_store(prepared)
+            except Exception:
+                # The failed store released its own lock; the ones not launched
+                # have left the queue and must not keep theirs.
+                for node, lock_result, _ in ready[i + 1 :]:
+                    self._inner_cache.dec_lock_ref(node, lock_result.to_dec_params())
+                raise
 
-    def _store_prefix(self, req: Req, token_ids: Sequence[int]) -> None:
-        """Store a page-aligned prefix and its exact SWA/state snapshot."""
+    def _prepare_prefix_store(
+        self, req: Req, token_ids: Sequence[int]
+    ) -> Optional[tuple[Any, IncLockRefResult, _StoreRequest]]:
+        """Resolve and lock a page-aligned prefix and its exact SWA/state snapshot."""
         namespace_kwargs = _namespace_kwargs(
             self.flexkv_connector, req.extra_key, req.cache_salt
         )
         if namespace_kwargs is None:
-            return
+            return None
         aligned_length = len(token_ids) // self.page_size * self.page_size
         if aligned_length <= 0:
-            return
+            return None
         token_ids = list(token_ids[:aligned_length])
         key = RadixKey(
             array("q", token_ids),
@@ -577,11 +608,11 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         node = match.last_device_node
         indices = self._inner_cache.path_device_indices(match.last_device_node)
         if self._inner_cache.is_root(node) or indices.numel() == 0:
-            return
+            return None
         if indices.numel() < len(token_ids):
             token_ids = token_ids[: indices.numel()]
         if not token_ids or len(token_ids) != indices.numel():
-            return
+            return None
 
         lock_result = self._inner_cache.inc_lock_ref(node)
         with self._node_lock:
@@ -595,6 +626,12 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             namespace=namespace_kwargs.get("namespace"),
             hash_owner=req,
         )
+        return (node, lock_result, pending)
+
+    def _launch_prepared_store(
+        self, prepared: tuple[Any, IncLockRefResult, _StoreRequest]
+    ) -> None:
+        node, lock_result, pending = prepared
         try:
             task_id = self._launch_store(pending)
         except Exception:
@@ -604,10 +641,16 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             self._inner_cache.dec_lock_ref(node, lock_result.to_dec_params())
             return
         with self._node_lock:
-            self._inflight_store_nodes[store_key] = (
+            self._inflight_store_nodes[pending.store_key] = (
                 node,
                 lock_result.to_dec_params(),
             )
+
+    def _store_prefix(self, req: Req, token_ids: Sequence[int]) -> None:
+        """Store a page-aligned prefix and its exact SWA/state snapshot."""
+        prepared = self._prepare_prefix_store(req, token_ids)
+        if prepared is not None:
+            self._launch_prepared_store(prepared)
 
     def _launch_decode_store(self, store_rid, req, token_ids, kv_indices, namespace) -> int:
         return self._launch_store(

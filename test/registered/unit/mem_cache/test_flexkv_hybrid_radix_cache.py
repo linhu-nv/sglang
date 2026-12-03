@@ -495,6 +495,116 @@ def test_prefill_boundary_is_stored_with_an_independent_tracking_key(salt):
         ).get("namespace")
 
 
+def _grid_store_cache(indices):
+    inner = MagicMock()
+    inner.is_root.return_value = False
+    inner.is_eagle = False
+    node = object()
+    inner.match_prefix.return_value = SimpleNamespace(
+        last_device_node=node, device_prefix_len=int(indices.numel())
+    )
+    inner.path_device_indices.return_value = indices
+    dec_params = object()
+    inner.inc_lock_ref.return_value = SimpleNamespace(to_dec_params=lambda: dec_params)
+    connector = MagicMock(supports_cache_namespace=True)
+    connector.store_kv.return_value = 17
+    cache = FlexKVHybridRadixCache.__new__(FlexKVHybridRadixCache)
+    cache._inner_cache = inner
+    cache.flexkv_connector = connector
+    cache.page_size = 4
+    cache._node_lock = threading.Lock()
+    cache._store_generation = 0
+    cache._inflight_store_nodes = {}
+    cache._deferred_grid_stores = []
+    return cache, inner, connector, node, dec_params
+
+
+def _no_cuda_streams(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: MagicMock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda *a, **k: nullcontext())
+
+
+def _grid_req(rid="request"):
+    return SimpleNamespace(
+        rid=rid,
+        cache_request_handle=CacheRequestHandle(rid, 0),
+        extra_key=None,
+        cache_salt=None,
+        full_untruncated_fill_ids=array("q", [1, 2, 3, 4]),
+    )
+
+
+def test_deferred_grid_store_locks_its_pages_until_the_forward_is_done(monkeypatch):
+    monkeypatch.setenv("SGLANG_FLEXKV_GRID_STORE_FENCE", "event")
+    _no_cuda_streams(monkeypatch)
+    indices = torch.tensor([8, 9, 10, 11], dtype=torch.int64)
+    cache, inner, connector, node, dec_params = _grid_store_cache(indices)
+    event = MagicMock()
+    event.query.return_value = False
+    cache._last_forward_event = event
+
+    cache._store_grid_point(_grid_req(), 0, 4, up_to=4)
+
+    inner.inc_lock_ref.assert_called_once_with(node)
+    connector.store_kv.assert_not_called()
+    assert len(cache._deferred_grid_stores) == 1
+
+    # Pages the tree hands out later must not replace the locked ones.
+    inner.path_device_indices.return_value = torch.tensor([0, 1, 2, 3])
+    cache.poll_deferred_stores()
+    connector.store_kv.assert_not_called()
+
+    event.query.return_value = True
+    cache.poll_deferred_stores()
+
+    assert connector.store_kv.call_count == 1
+    assert connector.store_kv.call_args.args[2] is indices
+    assert inner.match_prefix.call_count == 1
+    inner.dec_lock_ref.assert_not_called()
+    assert cache._deferred_grid_stores == []
+    assert cache._inflight_store_nodes == {
+        _tracking_key("request") + ":flexkv-store:0": (node, dec_params)
+    }
+
+
+def test_grid_store_after_a_finished_forward_is_not_deferred(monkeypatch):
+    monkeypatch.setenv("SGLANG_FLEXKV_GRID_STORE_FENCE", "event")
+    _no_cuda_streams(monkeypatch)
+    cache, inner, connector, _, _ = _grid_store_cache(torch.tensor([8, 9, 10, 11]))
+    event = MagicMock()
+    event.query.return_value = True
+    cache._last_forward_event = event
+
+    cache._store_grid_point(_grid_req(), 0, 4, up_to=4)
+
+    assert connector.store_kv.call_count == 1
+    assert cache._deferred_grid_stores == []
+
+
+def test_failed_deferred_launch_releases_the_locks_it_did_not_launch(monkeypatch):
+    monkeypatch.setenv("SGLANG_FLEXKV_GRID_STORE_FENCE", "event")
+    _no_cuda_streams(monkeypatch)
+    cache, inner, connector, node, dec_params = _grid_store_cache(
+        torch.tensor([8, 9, 10, 11])
+    )
+    event = MagicMock()
+    event.query.return_value = False
+    cache._last_forward_event = event
+    cache._store_grid_point(_grid_req("a"), 0, 4, up_to=4)
+    cache._store_grid_point(_grid_req("b"), 0, 4, up_to=4)
+    assert inner.inc_lock_ref.call_count == 2
+
+    event.query.return_value = True
+    connector.store_kv.side_effect = RuntimeError("store failed")
+    with pytest.raises(RuntimeError, match="store failed"):
+        cache.poll_deferred_stores()
+
+    # One release by the failed launch, one for the entry it never reached.
+    assert inner.dec_lock_ref.call_args_list == [call(node, dec_params)] * 2
+    assert cache._deferred_grid_stores == []
+    assert cache._inflight_store_nodes == {}
+
+
 def _forwarding_connector():
     """FlexKV main connector shape: an explicit ``namespace=None`` parameter
     forwarded verbatim to the KV manager (taco-project/FlexKV b77b125)."""
@@ -582,6 +692,7 @@ def test_reset_drains_flexkv_before_releasing_inner_slots():
     cache._restore_generation = 0
     cache._node_lock = threading.Lock()
     cache._inflight_store_nodes = {}
+    cache._deferred_grid_stores = [(MagicMock(), (object(), MagicMock(), MagicMock()))]
 
     cache.reset()
 
@@ -589,6 +700,9 @@ def test_reset_drains_flexkv_before_releasing_inner_slots():
         call.connector.reset(),
         call.inner.reset(),
     ]
+    # The inner reset drops the deferred stores' tree locks with the tree.
+    assert cache._deferred_grid_stores == []
+    inner.dec_lock_ref.assert_not_called()
 
 
 def test_reset_frees_uncommitted_restore_after_connector_drain():
