@@ -35,8 +35,6 @@ def _flexkv_factory(ctx):
         raise ValueError("FlexKV does not support --enable-streaming-session yet")
     if ctx.enable_hierarchical_cache:
         raise ValueError("FlexKV cannot be combined with --enable-hierarchical-cache")
-    if ctx.is_hybrid_ssm:
-        raise NotImplementedError("FlexKV does not support Mamba/SSM pools yet")
     if ctx.params.is_eagle:
         # N bigram KV slots depend on N+1 raw tokens. The connector's token-only
         # key uses N tokens and would drop the distinguishing boundary token.
@@ -122,7 +120,7 @@ def _flexkv_factory(ctx):
         attn_cp_group=attn_cp_group,
     )
 
-    if ctx.is_hybrid_swa:
+    if ctx.is_hybrid_swa or ctx.is_hybrid_ssm:
         from sglang.srt.mem_cache.registry import create_unified_radix_cache
         from sglang.srt.mem_cache.storage.flexkv.flexkv_hybrid_radix_cache import (
             FlexKVHybridRadixCache,

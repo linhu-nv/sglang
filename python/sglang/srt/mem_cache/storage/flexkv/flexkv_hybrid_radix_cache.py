@@ -54,6 +54,8 @@ logger = logging.getLogger(__name__)
 @dataclass
 class _LoadMarker:
     device_length: int
+    # The inner match's branch point, restored if the load does not happen.
+    mamba_branching_seqlen: Optional[int] = None
 
 
 @dataclass
@@ -67,6 +69,25 @@ class _StoreRequest:
     swa: bool = True
     # Request whose cached block-hash chain the store may reuse.
     hash_owner: Any = None
+    # Physical GPU state slot of the Mamba checkpoint at the prefix end.
+    state_slot: Optional[int] = None
+
+
+def _mamba_state_groups(mamba_pool) -> list[dict[str, Any]]:
+    """Group a MambaPool's per-layer state views by the tensor they slice.
+
+    Each group lists, per layer, a ``[num_slots, ...]`` view whose row ``i``
+    is slot ``i``'s state of that layer.
+    """
+    groups: dict[tuple[str, int], dict[str, Any]] = {}
+    for field, view, _, layer_id in mamba_pool._iter_transfer_state_entries():
+        key = (field, view.untyped_storage().data_ptr())
+        group = groups.setdefault(
+            key, {"name": f"{field}{len(groups)}", "buffers": [], "layer_ids": []}
+        )
+        group["buffers"].append(view)
+        group["layer_ids"].append(int(layer_id))
+    return list(groups.values())
 
 
 class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
@@ -86,6 +107,8 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
     # pages of prefill puts snapshots on a grid instead; 0 keeps turn-end only.
     # Declared here so __getattr__ never forwards it to the inner cache.
     _swa_grid_tokens: int = 0
+    # Mamba component of the inner cache when FlexKV also holds its states.
+    _mamba: Any = None
 
     def __init__(
         self,
@@ -135,11 +158,28 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                 "FlexKV does not support the independent DSv4 HiSparse "
                 "device-page mapping yet"
             )
+        self._mamba = None
+        state_kwargs = {}
+        if inner_cache.supports_mamba():
+            self._mamba = self._init_mamba_state(inner_cache, kvcache)
+            state_kwargs = dict(
+                state_groups=_mamba_state_groups(kvcache.mamba_pool),
+                attention_layer_ids=[
+                    layer_id
+                    for layer_id, _ in sorted(
+                        kvcache.full_attention_layer_id_mapping.items(),
+                        key=lambda item: item[1],
+                    )
+                ],
+            )
+            # FlexKV holds the attention KV; the state goes to its state pool.
+            kvcache = kvcache.full_kv_pool
         self.flexkv_connector = FlexKVConnector(
             sgl_model_config=model_config,
             server_args=server_args,
             page_size=self.page_size,
             kvcache=kvcache,
+            **state_kwargs,
             tp_rank=tp_rank,
             dp_rank=dp_rank,
             pp_rank=pp_rank,
@@ -184,6 +224,44 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                 envs.SGLANG_FLEXKV_GRID_STORE_FENCE.get(),
             )
 
+    @staticmethod
+    def _init_mamba_state(inner_cache, kvcache):
+        """The Mamba component, after rejecting the modes FlexKV cannot hold.
+
+        A stored state must equal the model state at its node's end. That
+        holds for the full-precision tracked checkpoints of the extra buffer;
+        int8 checkpoints, a ReplaySSM ring that lags the slot, host-only
+        checkpoints and the no-buffer mode are not supported yet.
+        """
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+        if not hasattr(kvcache, "mamba_pool") or not hasattr(kvcache, "full_kv_pool"):
+            raise NotImplementedError(
+                f"FlexKV supports Mamba state only with HybridLinearKVPool, got {type(kvcache).__name__}"
+            )
+        mamba = inner_cache.components.get(ComponentType.MAMBA)
+        if mamba is None:
+            raise NotImplementedError("FlexKV Mamba support needs the unified radix cache")
+        if not getattr(inner_cache, "enable_mamba_extra_buffer", False):
+            raise NotImplementedError(
+                "FlexKV Mamba support needs --mamba-scheduler-strategy extra_buffer"
+            )
+        if mamba.quantizes_checkpoints:
+            raise NotImplementedError("FlexKV does not support int8 Mamba checkpoints yet")
+        if getattr(kvcache.mamba_pool, "replayssm_write_pos", None) is not None:
+            raise NotImplementedError("FlexKV does not support ReplaySSM state yet")
+        if mamba._mamba_host_only_checkpoint():
+            raise NotImplementedError(
+                "FlexKV does not support host-only Mamba checkpoints"
+            )
+        return mamba
+
+    def _physical_state_slot(self, slot: torch.Tensor) -> int:
+        mamba = self.__dict__.get("_mamba")
+        storage, sub_pool = mamba._state()
+        ids = self.token_to_kv_pool_allocator.state_ids(sub_pool)
+        return int(ids.ids(slot.reshape(-1).to(torch.int64))[0].item())
+
     def reset(self) -> None:
         # FlexKV still owns references to GPU source/destination slots while an
         # asynchronous store or layerwise load is in flight. Drain those tasks
@@ -209,6 +287,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         self.release_host_resources()
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
+        mamba = self.__dict__.get("_mamba")
         if params.req is not None and self.has_uncommitted_restore(params.req):
             raise RuntimeError(
                 f"FlexKV prefix rematch before restore commit: rid={_request_key(params.req.cache_request_handle)}"
@@ -256,13 +335,30 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
 
         self._load_markers[_request_key(params.req.cache_request_handle)] = _LoadMarker(
             device_length=device_length,
+            mamba_branching_seqlen=result.mamba_branching_seqlen,
         )
-        return result._replace(
+        result = result._replace(
             last_host_node=result.last_device_node,
             best_match_node=result.last_device_node,
             host_hit_length=hit_length,
             cache_protected_len=device_length,
         )
+        if mamba is not None:
+            # The restore moves the Mamba boundary to the end of the FlexKV hit,
+            # so the branch point must lie past it (the inner match placed it
+            # past the device prefix only).
+            from sglang.srt.mem_cache.unified_cache.components.mamba import (
+                branching_checkpoint_depth,
+            )
+
+            result = result._replace(
+                mamba_branching_seqlen=branching_checkpoint_depth(
+                    result.full_kv_hit_length,
+                    device_length + hit_length,
+                    mamba.mamba_checkpoint_grid,
+                )
+            )
+        return result
 
     def launch_pending_loads(self, reqs: list[Req]) -> None:
         """Submit the restores prepared during admission as one batch."""
@@ -272,6 +368,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             )
 
     def init_load_back(self, params: InitLoadBackParams) -> tuple[int, Any]:
+        mamba = self.__dict__.get("_mamba")
         req = params.req
         if _request_key(req.cache_request_handle) in self._restore_leases:
             raise RuntimeError(
@@ -286,15 +383,29 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             return 0, req.last_node
 
         device_indices = self._alloc_restore_slots(req, params.host_hit_length)
-        ready = device_indices is not None
+        state_slot = None
+        allocated_state = None
+        if mamba is not None and device_indices is not None:
+            # The state is written into the request's own slot: the one its
+            # match took for the copy-on-write, or a new one.
+            if not req.kv.holds_mamba:
+                allocated_state = mamba._alloc_request_state_slot(req)
+            if req.kv.holds_mamba:
+                state_slot = self._physical_state_slot(req.kv.mamba_pool_idx)
+        ready = device_indices is not None and (
+            mamba is None or state_slot is not None
+        )
         sync_ready = getattr(self.flexkv_connector, "sync_load_ready", None)
         if callable(sync_ready):
-            # Agree after the FULL/SWA allocation retry and before registering
-            # a lease or entering either synchronous or layerwise restore.
+            # Agree after the FULL/SWA/state allocation retry and before
+            # registering a lease or entering either restore path.
             ready = sync_ready(ready)
         if not ready:
             if device_indices is not None:
                 self.token_to_kv_pool_allocator.free(device_indices)
+            if mamba is not None:
+                self._free_restore_state_slot(req, allocated_state)
+                req.mamba_branching_seqlen = marker.mamba_branching_seqlen
             self.flexkv_connector.release_pending(
                 _request_key(req.cache_request_handle)
             )
@@ -315,7 +426,9 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             # Same fence as FlexKVRadixCache._allocate_and_load.
             torch.cuda.synchronize()
             loaded = self.flexkv_connector.retrieve_kv(
-                _request_key(req.cache_request_handle), device_indices
+                _request_key(req.cache_request_handle),
+                device_indices,
+                **({} if state_slot is None else {"state_slot": state_slot}),
             )
 
         # Admission planning uses the lookup hit length. Keep load-back
@@ -335,7 +448,17 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                 )
             self.token_to_kv_pool_allocator.free(lease.device_indices)
             self._commit_restore(req)
+            if mamba is not None:
+                # The pending copy-on-write (or clear) rewrites the slot, so a
+                # failed GET leaves no partial state behind.
+                self._free_restore_state_slot(req, allocated_state)
+                req.mamba_branching_seqlen = marker.mamba_branching_seqlen
             return 0, req.last_node
+
+        if mamba is not None:
+            # The loaded state supersedes the copy of the device-prefix state.
+            mamba._adopt_loaded_state(req)
+            req._flexkv_mamba_branch = req.mamba_branching_seqlen
 
         if (
             self.supports_swa()
@@ -364,6 +487,14 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         req._flexkv_uncached_restore = True
         req._flexkv_restore_tree_owned_len = marker.device_length
         return int(device_indices.numel()), req.last_node
+
+    def _free_restore_state_slot(self, req: Req, allocated: Optional[torch.Tensor]) -> None:
+        mamba = self.__dict__.get("_mamba")
+        if allocated is None:
+            return
+        storage, sub_pool = mamba._state()
+        storage.free_state_slots(sub_pool, allocated)
+        req.kv.mamba_pool_idx = None
 
     def _restore_tail_lengths(self, host_hit_length: int) -> int | dict[str, int]:
         tail_length = min(self.page_size, host_hit_length)
@@ -493,10 +624,27 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         self._commit_restore(req)
         self._release_load_marker(req.cache_request_handle)
         if req.finished():
-            self._store_prefix(req, req.full_untruncated_fill_ids[:up_to])
+            fill_ids = req.full_untruncated_fill_ids[:up_to]
+            branch = self._mamba_branch_to_store(req, len(fill_ids))
+            if branch is not None:
+                # The branch checkpoint is where later requests diverge from
+                # this one; each FlexKV store keeps one state, at its end.
+                self._store_prefix(req, fill_ids[:branch])
+            self._store_prefix(req, fill_ids)
         elif self._swa_grid_tokens > 0 and not self.__dict__.get("_pd_decode", False):
             # PD decode: the prompt came from prefill, which already stored it.
             self._store_grid_point(req, previous, self._swa_grid_tokens, up_to=up_to)
+
+    def _mamba_branch_to_store(self, req: Req, length: int) -> Optional[int]:
+        mamba = self.__dict__.get("_mamba")
+        if mamba is None:
+            return None
+        branch = req.__dict__.pop("_flexkv_mamba_branch", None)
+        if branch is None:
+            branch = req.mamba_branching_seqlen
+        if branch is None or not 0 < branch < length:
+            return None
+        return branch
 
     def free_kv_row(self, kv, ranges) -> None:
         # A mid-decode store may still be reading these slots.
@@ -589,6 +737,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         self, req: Req, token_ids: Sequence[int]
     ) -> Optional[tuple[Any, IncLockRefResult, _StoreRequest]]:
         """Resolve and lock a page-aligned prefix and its exact SWA/state snapshot."""
+        mamba = self.__dict__.get("_mamba")
         namespace_kwargs = _namespace_kwargs(
             self.flexkv_connector, req.extra_key, req.cache_salt
         )
@@ -614,6 +763,19 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         if not token_ids or len(token_ids) != indices.numel():
             return None
 
+        state_slot = None
+        if mamba is not None:
+            # The match ends at the deepest node holding a state, which is the
+            # model state after exactly these tokens.
+            from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+            value = self._inner_cache.tree_core.get_component_device_value(
+                node, ComponentType.MAMBA
+            )
+            if value is None:
+                return None
+            state_slot = self._physical_state_slot(value)
+
         lock_result = self._inner_cache.inc_lock_ref(node)
         with self._node_lock:
             store_key = f"{_request_key(req.cache_request_handle)}:flexkv-store:{self._store_generation}"
@@ -625,6 +787,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             kv_indices=indices,
             namespace=namespace_kwargs.get("namespace"),
             hash_owner=req,
+            state_slot=state_slot,
         )
         return (node, lock_result, pending)
 
@@ -698,6 +861,11 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                         else {}
                     ),
                     **({} if pending.swa else {"swa": False}),
+                    **(
+                        {"state_slot": pending.state_slot}
+                        if pending.swa and pending.state_slot is not None
+                        else {}
+                    ),
                     **_block_hash_kwargs(
                         self.flexkv_connector,
                         pending.token_ids,
