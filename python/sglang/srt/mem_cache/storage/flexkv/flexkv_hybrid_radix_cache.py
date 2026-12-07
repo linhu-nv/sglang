@@ -257,7 +257,8 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         return mamba
 
     def _physical_state_slot(self, slot: torch.Tensor) -> int:
-        storage, sub_pool = self._mamba._state()
+        mamba = self.__dict__.get("_mamba")
+        storage, sub_pool = mamba._state()
         ids = self.token_to_kv_pool_allocator.state_ids(sub_pool)
         return int(ids.ids(slot.reshape(-1).to(torch.int64))[0].item())
 
@@ -286,6 +287,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         self.release_host_resources()
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
+        mamba = self.__dict__.get("_mamba")
         if params.req is not None and self.has_uncommitted_restore(params.req):
             raise RuntimeError(
                 f"FlexKV prefix rematch before restore commit: rid={_request_key(params.req.cache_request_handle)}"
@@ -341,7 +343,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             host_hit_length=hit_length,
             cache_protected_len=device_length,
         )
-        if self._mamba is not None:
+        if mamba is not None:
             # The restore moves the Mamba boundary to the end of the FlexKV hit,
             # so the branch point must lie past it (the inner match placed it
             # past the device prefix only).
@@ -353,7 +355,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                 mamba_branching_seqlen=branching_checkpoint_depth(
                     result.full_kv_hit_length,
                     device_length + hit_length,
-                    self._mamba.mamba_checkpoint_grid,
+                    mamba.mamba_checkpoint_grid,
                 )
             )
         return result
@@ -366,6 +368,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             )
 
     def init_load_back(self, params: InitLoadBackParams) -> tuple[int, Any]:
+        mamba = self.__dict__.get("_mamba")
         req = params.req
         if _request_key(req.cache_request_handle) in self._restore_leases:
             raise RuntimeError(
@@ -382,15 +385,15 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         device_indices = self._alloc_restore_slots(req, params.host_hit_length)
         state_slot = None
         allocated_state = None
-        if self._mamba is not None and device_indices is not None:
+        if mamba is not None and device_indices is not None:
             # The state is written into the request's own slot: the one its
             # match took for the copy-on-write, or a new one.
             if not req.kv.holds_mamba:
-                allocated_state = self._mamba._alloc_request_state_slot(req)
+                allocated_state = mamba._alloc_request_state_slot(req)
             if req.kv.holds_mamba:
                 state_slot = self._physical_state_slot(req.kv.mamba_pool_idx)
         ready = device_indices is not None and (
-            self._mamba is None or state_slot is not None
+            mamba is None or state_slot is not None
         )
         sync_ready = getattr(self.flexkv_connector, "sync_load_ready", None)
         if callable(sync_ready):
@@ -400,7 +403,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         if not ready:
             if device_indices is not None:
                 self.token_to_kv_pool_allocator.free(device_indices)
-            if self._mamba is not None:
+            if mamba is not None:
                 self._free_restore_state_slot(req, allocated_state)
                 req.mamba_branching_seqlen = marker.mamba_branching_seqlen
             self.flexkv_connector.release_pending(
@@ -445,16 +448,16 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
                 )
             self.token_to_kv_pool_allocator.free(lease.device_indices)
             self._commit_restore(req)
-            if self._mamba is not None:
+            if mamba is not None:
                 # The pending copy-on-write (or clear) rewrites the slot, so a
                 # failed GET leaves no partial state behind.
                 self._free_restore_state_slot(req, allocated_state)
                 req.mamba_branching_seqlen = marker.mamba_branching_seqlen
             return 0, req.last_node
 
-        if self._mamba is not None:
+        if mamba is not None:
             # The loaded state supersedes the copy of the device-prefix state.
-            self._mamba._adopt_loaded_state(req)
+            mamba._adopt_loaded_state(req)
             req._flexkv_mamba_branch = req.mamba_branching_seqlen
 
         if (
@@ -486,9 +489,10 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         return int(device_indices.numel()), req.last_node
 
     def _free_restore_state_slot(self, req: Req, allocated: Optional[torch.Tensor]) -> None:
+        mamba = self.__dict__.get("_mamba")
         if allocated is None:
             return
-        storage, sub_pool = self._mamba._state()
+        storage, sub_pool = mamba._state()
         storage.free_state_slots(sub_pool, allocated)
         req.kv.mamba_pool_idx = None
 
@@ -632,7 +636,8 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             self._store_grid_point(req, previous, self._swa_grid_tokens, up_to=up_to)
 
     def _mamba_branch_to_store(self, req: Req, length: int) -> Optional[int]:
-        if self._mamba is None:
+        mamba = self.__dict__.get("_mamba")
+        if mamba is None:
             return None
         branch = req.__dict__.pop("_flexkv_mamba_branch", None)
         if branch is None:
@@ -732,6 +737,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
         self, req: Req, token_ids: Sequence[int]
     ) -> Optional[tuple[Any, IncLockRefResult, _StoreRequest]]:
         """Resolve and lock a page-aligned prefix and its exact SWA/state snapshot."""
+        mamba = self.__dict__.get("_mamba")
         namespace_kwargs = _namespace_kwargs(
             self.flexkv_connector, req.extra_key, req.cache_salt
         )
@@ -758,7 +764,7 @@ class FlexKVHybridRadixCache(FlexKVCacheLifecycleMixin, BasePrefixCache):
             return None
 
         state_slot = None
-        if self._mamba is not None:
+        if mamba is not None:
             # The match ends at the deepest node holding a state, which is the
             # model state after exactly these tokens.
             from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
