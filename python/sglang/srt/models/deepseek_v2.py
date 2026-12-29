@@ -127,7 +127,9 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
     DispatchOutput,
 )
 from sglang.srt.layers.moe.topk import (
+    PremappedTopKOutput,
     TopK,
+    TopKOutput,
     TopKOutputFormat,
     fused_shared_expert_weight,
     is_expert_remapping_enabled,
@@ -1048,6 +1050,11 @@ class DeepseekV2MoE(nn.Module):
             )
         ]
 
+    @property
+    def routes_with_vision_bias(self) -> bool:
+        """Whether rows route through vision_topk, which biases image-token rows (DSV4.1 vision)."""
+        return self.gate.e_score_correction_bias_vl is not None and not self.is_hash
+
     def _can_dual_stream_graph(self, hidden_states: torch.Tensor) -> bool:
         return (
             _enable_pcg_dsv2_dual_stream
@@ -1076,12 +1083,26 @@ class DeepseekV2MoE(nn.Module):
         skip_shared_experts: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        source_topk: Optional[PremappedTopKOutput] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         """``return_moe_output`` asks for the pieces unmerged, as `MoEOutput`; only
         the TP paths honor it. Distinct from `get_forward().defer_moe_finalize`,
         the V2/V3 layer-boundary handoff. ``leave_output_sum`` returns those
         pieces with the selected finalize kernel, for
-        a boundary that owns reduction and the replicated shared add."""
+        a boundary that owns reduction and the replicated shared add.
+        ``source_topk``: routing done on the rows' source ranks by the sparse dispatch,
+        which admits only layers whose forward reaches forward_normal."""
+        if source_topk is not None:
+            return self.forward_normal(
+                hidden_states,
+                gemm_output_zero_allocator,
+                input_ids,
+                input_ids_global=input_ids_global,
+                skip_shared_experts=skip_shared_experts,
+                return_moe_output=return_moe_output,
+                leave_output_sum=leave_output_sum,
+                source_topk=source_topk,
+            )
         from sglang.srt.layers.moe.flashinfer_moe_ep import (
             fi_moe_ep_overlay_enabled,
             forward_fi_moe_ep,
@@ -1126,9 +1147,7 @@ class DeepseekV2MoE(nn.Module):
                 input_ids_global=input_ids_global,
             )
 
-        use_vision_topk = (
-            self.gate.e_score_correction_bias_vl is not None and not self.is_hash
-        )
+        use_vision_topk = self.routes_with_vision_bias
         if use_vision_topk and _is_hip:
             use_vision_topk = _hip_moe.batch_has_images(forward_batch)
         if not self._enable_a2a_moe:
@@ -1376,6 +1395,43 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states += shared_output
         return final_hidden_states
 
+    def route_rows(
+        self,
+        hidden_states: torch.Tensor,
+        gemm_output_zero_allocator: Optional[BumpAllocator],
+        row_input_ids: Optional[torch.Tensor],
+        use_vision_topk: bool,
+    ) -> TopKOutput:
+        """Top-k of ``hidden_states``; ``row_input_ids`` holds each row's token id (hash and
+        vision routing read it). The sparse dispatch routes each rank's own rows through it."""
+        # router_logits: (num_tokens, n_experts)
+        if _is_hip:
+            router_logits, router_logits_partials = _hip_moe.forward_gate(
+                self,
+                hidden_states,
+                gemm_output_zero_allocator,
+                fused_gate=not use_vision_topk,
+            )
+        else:
+            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+            router_logits_partials = None
+        topk_kwargs = (
+            {"input_ids": row_input_ids} if getattr(self, "is_hash", False) else {}
+        )
+        if router_logits_partials is not None:
+            topk_kwargs["router_logits_partials"] = router_logits_partials
+        if use_vision_topk:
+            return vision_topk(
+                self,
+                router_logits,
+                row_input_ids,
+            )
+        return self.topk(
+            hidden_states,
+            router_logits,
+            **topk_kwargs,
+        )
+
     def forward_normal(
         self,
         hidden_states: torch.Tensor,
@@ -1386,6 +1442,7 @@ class DeepseekV2MoE(nn.Module):
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        source_topk: Optional[PremappedTopKOutput] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         if self.shared_experts is not None and use_intel_amx_backend(
             self.shared_experts.gate_up_proj
@@ -1414,35 +1471,15 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     pre_quant_input=pre_quant_input,
                 )
-            # router_logits: (num_tokens, n_experts)
-            if _is_hip:
-                router_logits, router_logits_partials = _hip_moe.forward_gate(
-                    self,
+            if source_topk is not None:
+                # Each rank routed its own rows before the sparse dispatch.
+                topk_output = source_topk
+            else:
+                topk_output = self.route_rows(
                     hidden_states,
                     gemm_output_zero_allocator,
-                    fused_gate=not use_vision_topk,
-                )
-            else:
-                router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-                router_logits_partials = None
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            if router_logits_partials is not None:
-                topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
-                topk_output = vision_topk(
-                    self,
-                    router_logits,
-                    input_ids_global,
-                )
-            else:
-                topk_output = self.topk(
-                    hidden_states,
-                    router_logits,
-                    **topk_kwargs,
+                    row_input_ids=input_ids_global,
+                    use_vision_topk=use_vision_topk,
                 )
         else:
             pre_quant_input = None

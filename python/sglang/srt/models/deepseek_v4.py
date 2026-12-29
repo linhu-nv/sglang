@@ -112,7 +112,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
-from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.layers.moe import get_moe_a2a_backend, moe_l2_stage
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
@@ -3838,6 +3838,7 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 skip_shared_experts=transport.do_shared_local,
                 return_moe_output=transport.return_moe_output,
                 leave_output_sum=True,
+                source_topk=transport.source_topk,
             )
             return output.finish(hidden_states)
 
@@ -4468,6 +4469,8 @@ class DeepseekV4Model(nn.Module):
                         forward_batch=forward_batch,
                         input_ids_global=input_ids_global,
                     )
+        # The last ring MoE layer joins its L2 stage stream; a forward that skipped it joins here.
+        moe_l2_stage.join()
         if _is_cuda:
             state = residual_batch.read_output(
                 hidden_states, forward_batch, hc_boundary.FinalRead(), None

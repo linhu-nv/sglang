@@ -146,6 +146,12 @@ def prepare_humming_moe_layer(layer: FusedMoE, quant_config: dict):
         locks = torch.zeros(1024, dtype=torch.int32, device=device)
         layer.register_buffer("locks", locks)
 
+    if envs.SGLANG_OPT_MOE_L2_EXPERT_STAGE.get():
+        from sglang.srt.layers.moe import moe_l2_stage
+
+        # The weights are final here: staging reads their addresses inside CUDA graphs.
+        moe_l2_stage.register_layer(layer)
+
 
 def _prepare_humming_moe_sublayer(
     layer: FusedMoE,

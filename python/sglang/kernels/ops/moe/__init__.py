@@ -133,6 +133,27 @@ register_kernel(
     )
 )
 
+# Global -> local expert ids fused with the DP-attention MAX_LEN pad-row drop. One
+# launch replaces the four of the torch map (clamp, index, lt, where).
+register_kernel(
+    KernelSpec(
+        op="moe.map_local_topk_ids",
+        backend=KernelBackend.KDA,
+        target="sglang.kernels.kda_kernels.moe_dp_pad_local_ids_triton:map_local_topk_ids",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+# Ring-replica touch balance fused with the pad-row drop and the local-id map.
+register_kernel(
+    KernelSpec(
+        op="moe.ep_touch_balance_local_ids",
+        backend=KernelBackend.KDA,
+        target="sglang.kernels.kda_kernels.moe_ep_touch_balance_triton:ep_touch_balance_local_ids",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 
 def moe_align_block_size(
     topk_ids: torch.Tensor,
@@ -190,7 +211,50 @@ def topk_softmax(
     )
 
 
-__all__ = ["moe_align_block_size", "topk_softmax"]
+def map_local_topk_ids(
+    topk_ids: torch.Tensor,
+    local_expert_mapping: torch.Tensor,
+    dp_real_rows: Optional[torch.Tensor] = None,
+    dp_slot_rows: int = 0,
+) -> torch.Tensor:
+    """Local expert slots of ``topk_ids`` (``-1`` drops a route); with
+    ``dp_real_rows``, also drops every row past its DP slot's real count."""
+    return get_kernel("moe.map_local_topk_ids", KernelBackend.KDA)(
+        topk_ids, local_expert_mapping, dp_real_rows, dp_slot_rows
+    )
+
+
+def ep_touch_balance_local_ids(
+    topk_ids: torch.Tensor,
+    *,
+    ep_rank: int,
+    ep_size: int,
+    num_local_primary: int,
+    scratch: torch.Tensor,
+    stats: Optional[torch.Tensor] = None,
+    dp_real_rows: Optional[torch.Tensor] = None,
+    dp_slot_rows: int = 0,
+) -> torch.Tensor:
+    """Local slots of logical ``topk_ids`` under the ring replica layout after this
+    call's touch balancing (``-1``: another rank runs the route, or a pad row)."""
+    return get_kernel("moe.ep_touch_balance_local_ids", KernelBackend.KDA)(
+        topk_ids,
+        ep_rank=ep_rank,
+        ep_size=ep_size,
+        num_local_primary=num_local_primary,
+        scratch=scratch,
+        stats=stats,
+        dp_real_rows=dp_real_rows,
+        dp_slot_rows=dp_slot_rows,
+    )
+
+
+__all__ = [
+    "ep_touch_balance_local_ids",
+    "map_local_topk_ids",
+    "moe_align_block_size",
+    "topk_softmax",
+]
 
 
 # Triton kernels migrated from srt/layers/moe (RFC #29630, Phase 2.5);
@@ -255,6 +319,25 @@ register_kernel(
         op="moe.record_physical_counts",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.eplb_map_record:record_physical_counts",
+    )
+)
+
+# Predicted hot routed experts staged into persisting L2 lines, with the per-layer touched record.
+register_kernel(
+    KernelSpec(
+        op="moe.moe_l2_stage",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.moe_l2_stage:moe_l2_stage",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    )
+)
+# The dispatch-window companion: a ring layer's exact own-row slots, staged after its router.
+register_kernel(
+    KernelSpec(
+        op="moe.moe_l2_own_row_stage",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.moe_l2_stage:moe_l2_own_row_stage",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
     )
 )
 

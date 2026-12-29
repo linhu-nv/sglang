@@ -131,6 +131,21 @@ class ExpertLocationMetadata:
         num_logical_experts = model_config_for_expert_location.num_logical_experts
 
         base_num_physical_experts = common["base_num_physical_experts"]
+        from sglang.srt.layers.moe import ep_touch_balance
+
+        layout = ep_touch_balance.ring_layout_or_none(
+            num_logical=num_logical_experts,
+            num_physical=num_physical_experts,
+            ep_size=common["ep_size"],
+        )
+        if layout is not None:
+            return ExpertLocationMetadata.init_by_mapping(
+                model_config,
+                physical_to_logical_map=ep_touch_balance.ring_physical_to_logical_map(
+                    layout
+                ).repeat(num_layers, 1),
+                moe_ep_rank=moe_ep_rank,
+            )
         physical_to_logical_map = (
             torch.arange(0, base_num_physical_experts).repeat(num_layers, 1)
             % num_logical_experts

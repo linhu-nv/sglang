@@ -4,16 +4,17 @@ from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.moe import ep_touch_balance_local_ids, map_local_topk_ids
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
+    get_dp_pad_row_bounds,
     get_local_dp_buffer,
     is_allocation_symmetric,
-    is_dp_max_padding,
-    mask_dp_pad_moe_topk_ids,
 )
+from sglang.srt.layers.moe import ep_touch_balance
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.base import (
     BaseDispatcher,
@@ -22,15 +23,21 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
     DispatchOutput,
     DispatchOutputFormat,
 )
-from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutput, TopKOutputChecker
+from sglang.srt.layers.moe.topk import (
+    PremappedTopKOutput,
+    StandardTopKOutput,
+    TopKOutput,
+    TopKOutputChecker,
+)
 from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.runtime_context import get_lora, get_parallel
 from sglang.srt.utils.common import get_bool_env_var
-from sglang.srt.utils.device import get_device, is_hip
+from sglang.srt.utils.device import get_device, is_cuda, is_hip
 
+_is_cuda = is_cuda()
 _is_hip = is_hip()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 
@@ -149,6 +156,26 @@ class StandardDispatcher(BaseDispatcher):
         self.moe_ep_rank = get_parallel().moe_ep_rank
         self.local_expert_mapping = None
         self.expert_mask_gpu = None
+        self.ring_layout = ep_touch_balance.layout_for_layer(
+            self.num_experts, self.moe_ep_size
+        )
+        if self.ring_layout is not None and not (
+            _is_cuda
+            and not self.skip_local_expert_mapping
+            and not self.use_aiter_moe_runner
+            and self.num_local_shared_experts == 0
+        ):
+            # The ring placement is already loaded; the stock map would treat
+            # logical ids as physical slots and run the wrong experts.
+            raise ValueError(
+                "SGLANG_OPT_MOE_EP_TOUCH_BALANCE needs CUDA, a runner on local expert "
+                "ids (not aiter) and no fused shared experts"
+            )
+        # Per-layer histogram scratch of the touch-balance kernel; built here,
+        # never lazily: a buffer first zeroed inside a graph capture is garbage until
+        # that graph replays, and ranks would then disagree on owners.
+        self.touch_balance_scratch = None
+        self._build_touch_balance_scratch()
 
     @property
     def prebuild_pending(self) -> bool:
@@ -164,6 +191,15 @@ class StandardDispatcher(BaseDispatcher):
     def prebuild(self) -> None:
         if self.prebuild_pending:
             self.local_expert_mapping = self._build_local_expert_mapping()
+
+    def _build_touch_balance_scratch(self) -> None:
+        if self.ring_layout is None or self.touch_balance_scratch is not None:
+            return
+        # Zeroed once; each kernel call leaves its histogram zero again.
+        self.touch_balance_scratch = torch.zeros(
+            self.ring_layout.scratch_numel, dtype=torch.int32, device=get_device()
+        )
+        ep_touch_balance.stats_acc(self.touch_balance_scratch.device)
 
     def _build_local_expert_mapping(self) -> torch.Tensor:
         # Global expert id -> local slot, -1 for experts held elsewhere;
@@ -182,6 +218,43 @@ class StandardDispatcher(BaseDispatcher):
                 device="cpu",
             )
         return mapping
+
+    def local_topk_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """This EP rank's local slots of global ``topk_ids`` [rows, top_k] (-1: runs elsewhere),
+        with DP pad rows dropped; under the ring layout every rank must pass identical ids."""
+        return self._local_topk_ids(topk_ids)
+
+    def _local_topk_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        if self.ring_layout is not None:
+            return self._touch_balance_local_topk_ids(topk_ids)
+        if not (_MASK_DP_PAD_MOE and _is_cuda):
+            return _map_topk_ids_to_local_experts(topk_ids, self.local_expert_mapping)
+        # DP-attention MAX_LEN pad rows carry stale tokens whose routes pull extra
+        # experts into the grouped GEMM; -1 drops them (zero routed output).
+        bounds = get_dp_pad_row_bounds(topk_ids.shape[0])
+        dp_real_rows, dp_slot_rows = bounds if bounds is not None else (None, 0)
+        return map_local_topk_ids(
+            topk_ids.contiguous(),
+            self.local_expert_mapping,
+            dp_real_rows=dp_real_rows,
+            dp_slot_rows=dp_slot_rows,
+        )
+
+    def _touch_balance_local_topk_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        # topk_ids are logical (no EPLB dispatch); every EP rank sees the same rows,
+        # so all ranks agree on which one runs each route.
+        bounds = get_dp_pad_row_bounds(topk_ids.shape[0]) if _MASK_DP_PAD_MOE else None
+        dp_real_rows, dp_slot_rows = bounds if bounds is not None else (None, 0)
+        return ep_touch_balance_local_ids(
+            topk_ids.contiguous(),
+            ep_rank=self.moe_ep_rank,
+            ep_size=self.moe_ep_size,
+            num_local_primary=self.ring_layout.num_local_primary,
+            scratch=self.touch_balance_scratch,
+            stats=ep_touch_balance.stats_acc(self.touch_balance_scratch.device),
+            dp_real_rows=dp_real_rows,
+            dp_slot_rows=dp_slot_rows,
+        )
 
     def dispatch(
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
@@ -271,19 +344,13 @@ class StandardDispatcher(BaseDispatcher):
                     .to(device="cuda")
                 )
             elif not self.use_aiter_moe_runner:
-                if TopKOutputChecker.format_is_standard(topk_output):
-                    topk_ids_local = _map_topk_ids_to_local_experts(
-                        topk_output.topk_ids, self.local_expert_mapping
+                # Premapped ids arrive local with pad rows dropped (route-at-source dispatch).
+                if isinstance(topk_output, PremappedTopKOutput):
+                    pass
+                elif TopKOutputChecker.format_is_standard(topk_output):
+                    topk_output = topk_output._replace(
+                        topk_ids=self._local_topk_ids(topk_output.topk_ids)
                     )
-                    # Drop dp-attention MAX_LEN pad rows from the dispatch:
-                    # pad rows carry stale hidden through the router and
-                    # their expert outputs are discarded downstream — pure
-                    # wasted compute (and a masked-grouped-GEMM workspace
-                    # blow-up when they collide on the same top-k). -1 is the
-                    # drop sentinel both the triton and deep_gemm runners honor.
-                    if _MASK_DP_PAD_MOE and is_dp_max_padding():
-                        mask_dp_pad_moe_topk_ids(topk_ids_local)
-                    topk_output = topk_output._replace(topk_ids=topk_ids_local)
 
         return StandardDispatchOutput(
             hidden_states=hidden_states,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -12,8 +13,16 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.runtime_context import get_parallel, get_platform
 
+logger = logging.getLogger(__name__)
+
 _B12X_WO_MAX_TOKENS = 384
+# Rows up to which a second plan, sized for them, serves the projection; 0 means off.
+_B12X_WO_DECODE_MAX_TOKENS = min(
+    envs.SGLANG_OPT_SM120_B12X_WO_DECODE_MAX_TOKENS.get(), _B12X_WO_MAX_TOKENS
+)
 _B12X_WO_PLAN_CACHE: dict = {}
+# First row count the decode plan served, logged once per process.
+_B12X_WO_DECODE_PLAN_USED: list = []
 _B12X_WO_COS_SIN_CACHE: dict = {}
 _DIRECT_WEIGHT_UPDATE_ERROR = (
     "Online weight updates are not supported while SGLANG_OPT_SM120_B12X_WO_PROJ "
@@ -55,9 +64,11 @@ def _get_b12x_wo_plan_and_scratch(
     heads_per_group: int,
     nope_dim: int,
     rope_dim: int,
+    max_tokens: int = _B12X_WO_MAX_TOKENS,
 ):
     key = (
         device.index,
+        max_tokens,
         groups,
         group_width,
         rank,
@@ -76,7 +87,7 @@ def _get_b12x_wo_plan_and_scratch(
     wo = b12x.gemm.wo_projection
     caps = wo.Caps(
         device=device,
-        max_tokens=_B12X_WO_MAX_TOKENS,
+        max_tokens=max_tokens,
         groups=groups,
         group_width=group_width,
         rank=rank,
@@ -99,7 +110,7 @@ def _get_b12x_wo_plan_and_scratch(
     )
     prepare_default(
         plan.request(
-            name=f"sgl_b12x_wo_g{groups}_r{rank}_h{hidden}",
+            name=f"sgl_b12x_wo_g{groups}_r{rank}_h{hidden}_m{max_tokens}",
             prepare_call=lambda _: PreparedCall(run=lambda: None),
         )
     )
@@ -113,6 +124,25 @@ def _get_b12x_wo_plan_and_scratch(
         }
     _B12X_WO_PLAN_CACHE[key] = (wo, plan, scratch)
     return wo, plan, scratch
+
+
+def _b12x_wo_plan_capacities() -> tuple:
+    if _B12X_WO_DECODE_MAX_TOKENS > 0:
+        return (_B12X_WO_MAX_TOKENS, _B12X_WO_DECODE_MAX_TOKENS)
+    return (_B12X_WO_MAX_TOKENS,)
+
+
+def _b12x_wo_plan_capacity(m: int) -> int:
+    if 0 < m <= _B12X_WO_DECODE_MAX_TOKENS:
+        if not _B12X_WO_DECODE_PLAN_USED:
+            _B12X_WO_DECODE_PLAN_USED.append(m)
+            logger.info(
+                "b12x-wo: decode plan max_tokens=%d serves m=%d",
+                _B12X_WO_DECODE_MAX_TOKENS,
+                m,
+            )
+        return _B12X_WO_DECODE_MAX_TOKENS
+    return _B12X_WO_MAX_TOKENS
 
 
 def _get_b12x_cos_sin(freqs_cis: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -164,16 +194,18 @@ def setup_b12x_wo_projection(mqa_layer) -> None:
         hidden=hidden,
         block_size=(32, 32),
     )
-    _get_b12x_wo_plan_and_scratch(
-        wa_w.device,
-        groups,
-        group_width,
-        rank,
-        hidden,
-        heads_per_group,
-        mqa_layer.qk_nope_head_dim,
-        mqa_layer.qk_rope_head_dim,
-    )
+    for max_tokens in _b12x_wo_plan_capacities():
+        _get_b12x_wo_plan_and_scratch(
+            wa_w.device,
+            groups,
+            group_width,
+            rank,
+            hidden,
+            heads_per_group,
+            mqa_layer.qk_nope_head_dim,
+            mqa_layer.qk_rope_head_dim,
+            max_tokens=max_tokens,
+        )
     # Free raw wo_a weights and skip FP8 post-processing on the now-empty parameter.
     mqa_layer.wo_a.weight = nn.Parameter(
         torch.empty(0, dtype=wa_w.dtype, device=wa_w.device), requires_grad=False
@@ -193,6 +225,9 @@ def forward_b12x_wo_projection(
     pos = positions if positions.dtype == torch.int64 else positions.to(torch.int64)
     groups = mqa_layer.n_local_groups
     heads_per_group = mqa_layer.n_local_heads // groups
+    m = o.shape[0]
+    if m == 0:
+        return o.new_empty((0, mqa_layer.hidden_size))
     wo, plan, scratch = _get_b12x_wo_plan_and_scratch(
         o.device,
         groups,
@@ -202,11 +237,9 @@ def forward_b12x_wo_projection(
         heads_per_group,
         mqa_layer.qk_nope_head_dim,
         mqa_layer.qk_rope_head_dim,
+        max_tokens=_b12x_wo_plan_capacity(m),
     )
     cs = _get_b12x_cos_sin(mqa_layer.freqs_cis, o.device)
-    m = o.shape[0]
-    if m == 0:
-        return o.new_empty((0, mqa_layer.hidden_size))
 
     def _run(o_chunk: torch.Tensor, pos_chunk: torch.Tensor) -> torch.Tensor:
         bd = wo.bind_inv_rope(

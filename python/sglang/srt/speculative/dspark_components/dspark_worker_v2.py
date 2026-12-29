@@ -1,6 +1,7 @@
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol, runtime_checkable
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
@@ -44,6 +45,9 @@ from sglang.srt.speculative.draft_worker_common import (
     make_draft_block_spec_info,
     make_draft_sampler_capture_hook,
 )
+from sglang.srt.speculative.dspark_components.dspark_accept_stats import (
+    DsparkAcceptStats,
+)
 from sglang.srt.speculative.dspark_components.dspark_config import (
     DSV4_DRAFT_ATTENTION_BACKEND,
     draft_uses_compressed_kv_attention,
@@ -77,11 +81,21 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
 )
+from sglang.srt.speculative.dspark_components.dspark_suffix_draft import (
+    SKIP_ACCEPT_PATH,
+    SKIP_GRAMMAR,
+    SKIP_GRAPH_ACCEPT,
+    SKIP_SHAPE,
+    SKIP_WATERMARK,
+    DsparkSuffixDraft,
+    SuffixDraftStep,
+)
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     AcceptOuts,
     CommitInjectCtx,
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
+    accept_supports_copy_rows,
     draft_folds_static_commit,
     target_model_type,
     verify_logits_adjustments_are_noop,
@@ -170,6 +184,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     _sampling_accept_graph = None
     _rejection_noise = None
+    _suffix_draft = None
     _sim_draw_ahead = False
     num_sim_draws_ahead = 0
     _prepare_inputs_once = False
@@ -543,6 +558,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulated_correct_len=self._simulated_correct_len,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
+            accept_stats=self._build_accept_stats(),
         )
 
         self._forced_budget_frac: Optional[float] = None
@@ -572,6 +588,130 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)
+
+    def _build_accept_stats(self) -> Optional[DsparkAcceptStats]:
+        log_interval = envs.SGLANG_DSPARK_ACCEPT_PATH_LOG_INTERVAL.get()
+        if log_interval <= 0:
+            return None
+        return DsparkAcceptStats(
+            gamma=self.gamma,
+            log_interval=log_interval,
+            log_enabled=get_parallel().tp_rank == 0,
+            device=self.device,
+        )
+
+    def _ensure_suffix_draft(self, req_to_token_pool) -> None:
+        """Build the suffix draft once the request pool exists: its history is sized
+        by the pool's rows and allocated before CUDA-graph capture."""
+        if (
+            self._suffix_draft is not None
+            or not envs.SGLANG_OPT_DSPARK_SUFFIX_EXTEND.get()
+        ):
+            return
+        if not is_cuda() or self._simulated_correct_len is not None:
+            raise ValueError(
+                "SGLANG_OPT_DSPARK_SUFFIX_EXTEND needs CUDA and real acceptance "
+                "(unset SGLANG_SIMULATE_ACC_LEN)."
+            )
+        num_slots = int(req_to_token_pool.req_to_token.shape[0])
+        suffix_draft = DsparkSuffixDraft(
+            gamma=self.gamma,
+            min_match=envs.SGLANG_DSPARK_SUFFIX_MIN_MATCH.get(),
+            window=envs.SGLANG_DSPARK_SUFFIX_WINDOW.get(),
+            vocab_size=int(self.model_runner.model_config.vocab_size),
+            num_slots=num_slots,
+            device=self.device,
+            dp_rank=get_parallel().attn_dp_rank,
+        )
+        log_info_on_rank0(
+            logger,
+            "DSpark suffix extension: copy rows replace draft positions 2.. (min "
+            f"match {envs.SGLANG_DSPARK_SUFFIX_MIN_MATCH.get()}, window "
+            f"{suffix_draft.window}); history {num_slots} slots x "
+            f"{suffix_draft.history_cols} tokens = "
+            f"{suffix_draft.history_bytes / (1 << 20):.1f} MiB per rank.",
+        )
+        self._suffix_draft = suffix_draft
+
+    def _run_suffix(self, stage: str, call: Callable[[DsparkSuffixDraft], Any]) -> Any:
+        """Run one suffix-draft hook. A failure turns the copy off on this rank only;
+        the step goes on with DSpark's own drafts, whose verify shapes are the same."""
+        suffix_draft = self._suffix_draft
+        if suffix_draft is None or not suffix_draft.enabled:
+            return None
+        try:
+            return call(suffix_draft)
+        except Exception as exc:
+            suffix_draft.disable(stage=stage, exc=exc)
+            return None
+
+    def _suffix_skip_reason(
+        self,
+        *,
+        batch: ScheduleBatch,
+        proposal_folded: bool,
+        draft_block,
+        sampling_info,
+        simulate_bonus_sampling_info,
+        fold_eligible: bool,
+    ) -> Optional[str]:
+        """Why this step's accept would not apply the copy rows' one-hot draft
+        distribution, or None when it does."""
+        if batch.has_grammar:
+            return SKIP_GRAMMAR
+        if fold_eligible or self._sampling_graph_eligible(
+            batch=batch,
+            proposal_folded=proposal_folded,
+            sampling_info=sampling_info,
+            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+        ):
+            return SKIP_GRAPH_ACCEPT
+        # A watermark may swap the sampling info the accept path is resolved from.
+        if self.target_worker.model_runner.watermark is not None:
+            return SKIP_WATERMARK
+        if not accept_supports_copy_rows(
+            sampling_info=sampling_info,
+            draft_block=draft_block,
+            rejection_noise=self._rejection_noise,
+            block_verification=get_spec().speculative_use_block_verification,
+        ):
+            return SKIP_ACCEPT_PATH
+        logits = draft_block.corrected_logits
+        if logits is not None and tuple(logits.shape[:2]) != tuple(
+            draft_block.draft_tokens.shape
+        ):
+            return SKIP_SHAPE
+        return None
+
+    def _suffix_copy_step(
+        self,
+        suffix_draft: DsparkSuffixDraft,
+        *,
+        batch: ScheduleBatch,
+        proposal_folded: bool,
+        draft_block,
+        verify_ids_2d: torch.Tensor,
+        sampling_info,
+        simulate_bonus_sampling_info,
+        fold_eligible: bool,
+    ) -> Optional[SuffixDraftStep]:
+        """The copy override for this step; decided before any token is replaced."""
+        skip = self._suffix_skip_reason(
+            batch=batch,
+            proposal_folded=proposal_folded,
+            draft_block=draft_block,
+            sampling_info=sampling_info,
+            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            fold_eligible=fold_eligible,
+        )
+        suffix_draft.note_step(sampling_info=batch.sampling_info, skip=skip)
+        if skip is not None:
+            return None
+        return suffix_draft.propose(
+            req_pool_indices=batch.req_pool_indices,
+            anchors=verify_ids_2d[:, 0],
+            draft_tokens=draft_block.draft_tokens,
+        )
 
     def _on_prefill_target_hidden(self, batch, target_hidden):
         pass
@@ -659,6 +799,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                 f"{type(self.draft_model).__name__} folds the static verify commit, "
                 "but its FULL KV slots are not the target's unremapped slots"
             )
+        self._ensure_suffix_draft(
+            req_to_token_pool
+            if req_to_token_pool is not None
+            else self.model_runner.req_to_token_pool
+        )
 
     def init_attention_backends(self):
         if not self._hosts_draft:
@@ -685,6 +830,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     def init_cuda_graphs(self):
         if not self._hosts_draft:
             return
+        self._ensure_suffix_draft(self.model_runner.req_to_token_pool)
         capture_decode_cuda_graph = self._decode_graph_allowed
         available_mem = self._tp_sync.available_memory_gb(
             SpecTpSyncSite.DSPARK_MEM,
@@ -777,7 +923,11 @@ class DSparkWorkerV2(BaseSpecWorker):
     def block_accept_estimate_log_suffix(self) -> Optional[str]:
         if not self._hosts_draft:
             return None
-        return self._observers.block_accept_estimate_log_suffix()
+        parts = [self._observers.block_accept_estimate_log_suffix()]
+        if self._suffix_draft is not None:
+            parts.append(self._suffix_draft.log_suffix())
+        parts = [part for part in parts if part]
+        return ", ".join(parts) if parts else None
 
     def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
         if not self._hosts_draft:
@@ -1125,6 +1275,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         draft_block_ids = proposal.draft_block_ids
         draft_block = proposal.draft_block
         draft_tokens = draft_block.draft_tokens
+        # Host-side history loads for new slots; overlaps the draft on the GPU.
+        self._run_suffix("admit", lambda suffix: suffix.admit(batch.reqs))
         if coordination_plan is not None:
             coordination_plan.apply(batch, "target", rank, local_only=target_local_only)
 
@@ -1181,6 +1333,27 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             and not batch.has_grammar
         )
+        suffix_step = self._run_suffix(
+            "propose",
+            lambda suffix: self._suffix_copy_step(
+                suffix,
+                batch=batch,
+                proposal_folded=proposal.folded,
+                draft_block=draft_block,
+                verify_ids_2d=verify_ids_2d,
+                sampling_info=sampling_info,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                fold_eligible=fold_eligible,
+            ),
+        )
+        if suffix_step is not None:
+            draft_tokens = suffix_step.draft_tokens
+            verify_ids_2d = suffix_step.verify_ids
+            draft_block = msgspec.structs.replace(
+                draft_block,
+                draft_tokens=draft_tokens,
+                copy_rows=suffix_step.copy_rows,
+            )
         if not self._sim_draw_ahead:
             self._verify_executor.begin_simulated_step()
             if fold_eligible and self._verify_executor.verify_epilogue.simulate_fold:
@@ -1287,6 +1460,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         commit_block_accept_tokens_to_penalties(
             batch.sampling_info, accept.out_tokens, accept.commit_lens
+        )
+        self._run_suffix(
+            "commit",
+            lambda suffix: suffix.commit(
+                req_pool_indices=batch.req_pool_indices,
+                out_tokens=accept.out_tokens,
+                commit_lens=accept.commit_lens,
+                step=suffix_step,
+            ),
         )
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(

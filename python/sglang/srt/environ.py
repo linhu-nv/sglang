@@ -581,11 +581,21 @@ class Envs:
     SGLANG_DSPARK_STS_COLLECT_PATH = EnvStr("")
     SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH = EnvStr("")
     SGLANG_DSPARK_BLOCK_ACCEPT_ONLINE_INTERVAL = EnvInt(0)
+    # Verify steps between rank-0 logs of the accept-path counts (and, under block
+    # verification, realized vs token-wise expected accepts); 0 turns both off.
+    SGLANG_DSPARK_ACCEPT_PATH_LOG_INTERVAL = EnvInt(2000)
     SGLANG_DSPARK_ENABLE_SPS_RECORD = EnvBool(False)
     SGLANG_DSPARK_FP32_LM_HEAD = EnvBool(False)
     # Argmax every draft row, sampling requests included, accepted as a one-hot
     # draft: no step logits kept, lower acceptance at high temperatures.
     SGLANG_DSPARK_USE_GREEDY_DRAFT = EnvBool(False)
+    # Copy draft positions 2.. from the request's own history when its longest suffix
+    # match (ending at the anchor) is >= MIN_MATCH tokens and continues with DSpark's
+    # first draft; accepted with a one-hot draft distribution (lossless).
+    SGLANG_OPT_DSPARK_SUFFIX_EXTEND = EnvBool(False)
+    SGLANG_DSPARK_SUFFIX_MIN_MATCH = EnvInt(6)
+    # Tokens of each request's history loaded at its first decode step.
+    SGLANG_DSPARK_SUFFIX_WINDOW = EnvInt(131072)
     # Ragged verify takes its confidences from the online acceptance estimator even
     # when the draft checkpoint has a confidence head.
     SGLANG_DSPARK_USE_ONLINE_ESTIMATOR = EnvBool(False)
@@ -865,6 +875,10 @@ class Envs:
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
+    # PD decode with attn-DP and no radix cache: ignore an external routed_dp_rank
+    # (e.g. a KV-aware router's pick, which carries no prefix benefit there) and
+    # balance by DPBudget instead. Retries of a redirected request stay sticky.
+    SGLANG_DECODE_IGNORE_ROUTED_DP_RANK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
     # Deferred decode-side KV release: on abort, hold an in-flight request's KV
     # pages/slot until the prefill acks the transfer drained, or the timeout
@@ -1512,6 +1526,21 @@ class Envs:
     SGLANG_OPT_SM120_B12X_TWOSHOT_MAX_ROWS = EnvInt(128)
     # Min per-rank rows to switch 8-GPU PCIe TwoShot to 2-island (4x2) hierarchy; 0 disables.
     SGLANG_OPT_SM120_B12X_TWOSHOT_2ISLAND_MIN_ROWS = EnvInt(0)
+    # MoE combine (attention DP x EP8, b12x on): push only the nonzero routed-partial rows over
+    # cudaIpc instead of the b12x reduce-scatter, per row count where startup timing shows a win.
+    SGLANG_OPT_SM120_MOE_SPARSE_COMBINE = EnvBool(False)
+    # With SGLANG_OPT_SM120_MOE_SPARSE_COMBINE: also measure the 2-island sparse tree (2x4 ranks,
+    # one socket crossing per row) and use whichever of b12x / flat / island is fastest per row count.
+    SGLANG_OPT_SM120_MOE_SPARSE_COMBINE_ISLAND = EnvBool(False)
+    # With SGLANG_OPT_SM120_MOE_SPARSE_COMBINE: let the equal-slot DP reduce_scatterv combine (EP size ==
+    # attention DP size, the decode default) take the sparse path; off, those calls go straight to b12x.
+    SGLANG_OPT_SM120_MOE_SPARSE_COMBINE_RSV = EnvBool(False)
+    # MoE dispatch (attention DP x EP8, b12x 2-island on): each rank routes its own rows and pushes
+    # a row only to the ranks owning one of its experts, per row count where startup timing shows a win.
+    SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH = EnvBool(False)
+    # Debug floor for SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH: > 0 admits every row count from this value up,
+    # whatever the startup timing says, so a low-load correctness check runs the sparse path. 0: timing decides.
+    SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH_MIN_ROWS = EnvInt(0)
     # Fuse clamped-SiLU activation + MXFP8 quantization + EP scatter in Humming INDEXED MoE.
     SGLANG_OPT_SM120_HUMMING_FUSED_ACT_QUANT = EnvBool(False)
     # Overlap local DP shared experts on a dedicated CUDA stream across DP gather + routed MoE.
@@ -1520,6 +1549,15 @@ class Envs:
     SGLANG_OPT_SM120_DEEPGEMM_CANDIDATE_DECODE = EnvBool(False)
     # Use b12x.gemm.wo_projection (fused inv_rope + MXFP8 wo_a + wo_b) on SM120 MQALayer.
     SGLANG_OPT_SM120_B12X_WO_PROJ = EnvBool(False)
+    # With SGLANG_OPT_SM120_B12X_WO_PROJ: rows up to this count run a second wo plan sized for them
+    # (b12x picks its GEMM tiles from the plan's row capacity); 0 keeps the single 384-row plan.
+    SGLANG_OPT_SM120_B12X_WO_DECODE_MAX_TOKENS = EnvInt(0)
+    # SM12x b12x MXFP8 dense linears: profile FlashInfer's tactics per (N, K) at load and run the
+    # winner for 17-64 rows (bitwise equal: tactics differ only in output tile); off pins the default.
+    SGLANG_OPT_SM120_MXFP8_DECODE_TACTIC = EnvBool(False)
+    # SM120 native sparse-MLA decode of <= 64 rows per rank: when the default one-wave cap leaves
+    # a call unsplit, split it across up to this many waves of resident blocks; 0 keeps it unsplit.
+    SGLANG_OPT_SM120_NSA_NATIVE_MAX_WAVES = EnvInt(0)
     # Compute target lm_head projection in per-row FP8 via torch._scaled_mm.
     SGLANG_OPT_SM120_TARGET_FP8_LM_HEAD = EnvBool(False)
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
@@ -1604,12 +1642,46 @@ class Envs:
     # Wide-DP eager prefill uses compact routing storage; masked storage scales
     # with num_local_experts and can OOM on skewed batches.
     SGLANG_OPT_DG_COMPACT_EAGER = EnvBool(False)
-    # Drop dp-attention MAX_LEN pad rows from MoE dispatch (StandardDispatcher
-    # post-translation topk_ids -> -1): pad rows otherwise run the router on
-    # stale hidden values and burn expert compute whose outputs are discarded;
-    # colliding pad top-ks also inflate the DeepGEMM masked-GEMM workspace to
-    # OOM at saturation.  Capture-safe (reads only global_num_tokens_gpu).
+    # Drop DP-attention MAX_LEN pad rows from StandardDispatcher's routed MoE (local
+    # topk ids -> -1) in decode CUDA graphs, which read per-rank real rows the runner
+    # stages before each replay (runner_utils/dp_real_rows.py); eager keeps every row.
     SGLANG_OPT_MASK_DP_PAD_MOE = EnvBool(False)
+    # Ring EP replicas (needs --ep-num-redundant-experts ep*(ep-1), trivial init, no
+    # a2a, no EPLB): each StandardDispatcher call moves touched replicated experts
+    # off the busiest ranks so per-rank Humming weight streaming evens out.
+    SGLANG_OPT_MOE_EP_TOUCH_BALANCE = EnvBool(False)
+    # Decode log lines between counter summaries; arbitrary.
+    SGLANG_MOE_EP_TOUCH_BALANCE_LOG_INTERVAL = EnvInt(20)
+    # Decode / target-verify only, ring layers: during each MoE combine a side stream stages
+    # the next layer's predicted hot routed experts (the previous step's top slots) into a
+    # persisting L2 set-aside, so the next layer's Humming GEMMs read them from L2.
+    SGLANG_OPT_MOE_L2_EXPERT_STAGE = EnvBool(False)
+    # Bytes staged per layer, in MB; ~18.8 MB per DSV4.1-Flash slot, <= the 70 MiB set-aside.
+    SGLANG_OPT_MOE_L2_EXPERT_STAGE_MB = EnvFloat(56.0)
+    # Return the consumed layer's staged lines to normal priority before staging the next one;
+    # off: no self-eviction was measured without it, and it costs ~10 us of the window.
+    SGLANG_OPT_MOE_L2_EXPERT_STAGE_DEMOTE = EnvBool(False)
+    # Stop issuing prefetches this long after the stage starts; the combine window is ~48 us.
+    SGLANG_OPT_MOE_L2_EXPERT_STAGE_DEADLINE_US = EnvInt(45)
+    # Stage with L1-bypassing evict_last loads; prefetch.global.L2 hints issued at ~4x DRAM rate are
+    # mostly dropped (measured: 0.1 us saved per staged MB).
+    SGLANG_OPT_MOE_L2_EXPERT_STAGE_TOUCH = EnvBool(True)
+    # Dev A/B: stage even layer ids only, so odd layers are a cold control in the same steps.
+    SGLANG_OPT_MOE_L2_EXPERT_STAGE_ALTERNATE = EnvBool(False)
+    # CTAs of the combine-window stage kernel (64 measured best).
+    SGLANG_OPT_MOE_L2_EXPERT_STAGE_CTAS = EnvInt(64)
+    # With SGLANG_OPT_MOE_L2_EXPERT_STAGE: after each ring layer's router a side stream also stages
+    # the local slots this rank's own rows route to that have no replica elsewhere (exact, W13
+    # first), while the PCIe-bound row push and receive leave DRAM idle.
+    SGLANG_OPT_MOE_L2_DISPATCH_STAGE = EnvBool(False)
+    # Bytes per layer, in MB; the combine stage's bytes plus these should stay inside the set-aside.
+    SGLANG_OPT_MOE_L2_DISPATCH_STAGE_MB = EnvFloat(30.0)
+    SGLANG_OPT_MOE_L2_DISPATCH_STAGE_CTAS = EnvInt(16)
+    # Stop issuing this long after the stage starts; push + receive is ~55 us at cc=80.
+    SGLANG_OPT_MOE_L2_DISPATCH_STAGE_DEADLINE_US = EnvInt(60)
+    # Dev A/B only: windows of this many seconds cycle off -> combine stage -> both stages, and
+    # each decode line names its window (l2stage=off|A|AB, mix when it spans a switch).
+    SGLANG_OPT_MOE_L2_STAGE_TOGGLE_S = EnvInt(0)
     SGLANG_JIT_DEEPGEMM_PRECOMPILE = EnvBool(True)
     SGLANG_JIT_DEEPGEMM_FAST_WARMUP = EnvBool(False)
     SGLANG_IN_DEEPGEMM_PRECOMPILE_STAGE = EnvBool(False)

@@ -266,6 +266,8 @@ class _DpGatheredBufferWrapper:
     _dp_max_padding: bool = False
     _global_num_tokens: Optional[List[int]] = None
     _global_num_tokens_gpu: Optional[torch.Tensor] = None
+    # [num_dp_ranks] real rows per MAX_LEN slot, on device; None when not staged.
+    _dp_real_rows_gpu: Optional[torch.Tensor] = None
 
     @classmethod
     def set_metadata(cls, hidden_size: int, dtype: torch.dtype, device: torch.device):
@@ -282,12 +284,14 @@ class _DpGatheredBufferWrapper:
         dp_max_padding: bool,
         global_num_tokens: Optional[List[int]] = None,
         global_num_tokens_gpu: Optional[torch.Tensor] = None,
+        dp_real_rows_gpu: Optional[torch.Tensor] = None,
     ):
         cls._global_dp_buffer_len = global_dp_buffer_len
         cls._local_dp_buffer_len = local_dp_buffer_len
         cls._dp_max_padding = dp_max_padding
         cls._global_num_tokens = global_num_tokens
         cls._global_num_tokens_gpu = global_num_tokens_gpu
+        cls._dp_real_rows_gpu = dp_real_rows_gpu
 
     @classmethod
     def get_global_dp_buffer(cls, group: GroupCoordinator) -> torch.Tensor:
@@ -335,6 +339,21 @@ class _DpGatheredBufferWrapper:
         return cls._global_num_tokens_gpu
 
     @classmethod
+    def get_dp_pad_row_bounds(
+        cls, num_rows: int
+    ) -> Optional[Tuple[torch.Tensor, int]]:
+        real_rows = cls._dp_real_rows_gpu
+        slot_rows = cls._local_dp_buffer_len
+        if (
+            real_rows is None
+            or not cls._dp_max_padding
+            or slot_rows <= 0
+            or num_rows != real_rows.numel() * slot_rows
+        ):
+            return None
+        return real_rows, slot_rows
+
+    @classmethod
     def get_dp_hidden_size(cls) -> int:
         return get_flags().dp.buffer_hidden_size
 
@@ -357,13 +376,17 @@ def set_dp_buffer_len(
     dp_max_padding: bool,
     global_num_tokens: Optional[List[int]] = None,
     global_num_tokens_gpu: Optional[torch.Tensor] = None,
+    dp_real_rows_gpu: Optional[torch.Tensor] = None,
 ):
+    """``dp_real_rows_gpu``: a stable buffer of each DP slot's real row count that a
+    captured graph reads by address; None keeps every gathered row in the MoE."""
     _DpGatheredBufferWrapper.set_dp_buffer_len(
         global_dp_buffer_len,
         local_dp_buffer_len,
         dp_max_padding,
         global_num_tokens,
         global_num_tokens_gpu,
+        dp_real_rows_gpu,
     )
 
 
@@ -413,6 +436,13 @@ def set_dp_buffer_len_from_batch(forward_batch: ForwardBatch) -> None:
 
 def get_dp_global_num_tokens() -> List[int]:
     return _DpGatheredBufferWrapper.get_dp_global_num_tokens()
+
+
+def get_dp_pad_row_bounds(num_rows: int) -> Optional[Tuple[torch.Tensor, int]]:
+    """(real rows per DP slot on device, rows per slot) when ``num_rows`` is this
+    forward's MAX_LEN-gathered buffer and its real counts are staged, else None.
+    Slot r's real rows are its first ``real_rows[r]``; the rest are pad rows."""
+    return _DpGatheredBufferWrapper.get_dp_pad_row_bounds(num_rows)
 
 
 def get_dp_hidden_size() -> int:
@@ -804,54 +834,6 @@ def _dequant_per_token_group_fp8_kernel(
         tl.store(out_ptr + row * HIDDEN + offs, (qv * sv).to(tl.bfloat16), mask=mask)
 
 
-@triton.jit
-def _mask_dp_pad_topk_ids_kernel(
-    topk_ids_ptr,
-    counts_ptr,
-    max_len,
-    TOPK: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    rank = row // max_len
-    pos = row % max_len
-    valid = pos < tl.load(counts_ptr + rank)
-    if valid == 0:
-        offs = tl.arange(0, BLOCK)
-        tl.store(topk_ids_ptr + row * TOPK + offs, -1, mask=offs < TOPK)
-
-
-def mask_dp_pad_moe_topk_ids(topk_ids: torch.Tensor) -> None:
-    """Set MAX_LEN pad rows' (post-translation, local) topk_ids to -1 in place.
-
-    Under dp-attention MAX_LEN padding the gathered MoE buffer is
-    [num_dp_ranks * max_len, hidden] with rank r's real rows at
-    [r*max_len, r*max_len + global_num_tokens[r]); the pad rows carry stale
-    hidden values, run the router, and get dispatched into experts whose
-    outputs are then discarded by the post-reorder scatter — pure wasted
-    compute, and a masked-grouped-GEMM workspace blow-up when they collide
-    on the same top-k.  -1 is the drop sentinel both the triton fused_moe
-    (filter_expert) and the DeepGEMM EP preprocess honor.  Capture-safe:
-    per-batch state is read only from the replay-updated
-    global_num_tokens_gpu tensor.
-    """
-    counts = _DpGatheredBufferWrapper.get_dp_global_num_tokens_gpu()
-    if counts is None:
-        return
-    max_len = _DpGatheredBufferWrapper.get_local_dp_buffer_len()
-    rows, topk = topk_ids.shape
-    if max_len <= 0 or rows != counts.shape[0] * max_len:
-        # Layout mismatch (e.g. non-DP or logits-path caller): do nothing.
-        return
-    _mask_dp_pad_topk_ids_kernel[(rows,)](
-        topk_ids,
-        counts,
-        max_len,
-        TOPK=topk,
-        BLOCK=triton.next_power_of_2(topk),
-    )
-
-
 def _dp_gather_via_all_gatherv_fp8(
     global_tokens: torch.Tensor,
     local_real: torch.Tensor,
@@ -1113,7 +1095,11 @@ def can_use_dp_reduce_scatter() -> bool:
     return parallel.tp_size == parallel.num_dp_ranks * parallel.attn_tp_size
 
 
-def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
+def dp_reduce_scatter_tensor(
+    output: torch.Tensor, input: torch.Tensor, *, rows_mostly_zero: bool = False
+):
+    """``rows_mostly_zero``: ``input`` is a routed-expert partial right after the layer's
+    dispatch all-gather, so the sparse-row path may run (see reduce_scatter_tensor_sparse_rows)."""
     _note_dp_gather_in_prefill_graph()
     parallel = get_parallel()
     if parallel.attn_cp_size > 1 and input.shape[0] % parallel.tp_size:
@@ -1133,7 +1119,10 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
             get_parallel().tp_group.reduce_scatterv(input, output=output, sizes=sizes)
             return
     if get_parallel().tp_size == get_parallel().attn_dp_size:
-        get_parallel().tp_group.reduce_scatter_tensor(output, input)
+        if rows_mostly_zero:
+            get_parallel().tp_group.reduce_scatter_tensor_sparse_rows(output, input)
+        else:
+            get_parallel().tp_group.reduce_scatter_tensor(output, input)
     else:
         scattered_local_tokens = input.tensor_split(get_parallel().tp_size)[
             get_parallel().tp_rank

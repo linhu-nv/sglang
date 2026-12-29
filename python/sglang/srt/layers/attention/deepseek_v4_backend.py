@@ -177,6 +177,9 @@ _dsv4_triton_sparse_prefill = envs.SGLANG_DSV4_TRITON_SPARSE_PREFILL.get()
 _dsv4_triton_union = envs.SGLANG_DSV4_TRITON_UNION.get()
 _dsv4_triton_decode = envs.SGLANG_DSV4_TRITON_DECODE.get()
 _DSV4_TRITON_DECODE_SPLITS = envs.SGLANG_DSV4_TRITON_DECODE_SPLITS.get()
+_DSV4_TRITON_DECODE_MAX_WAVES = envs.SGLANG_OPT_SM120_NSA_NATIVE_MAX_WAVES.get()
+# Rows per rank up to which that fallback applies: the measured range (T=42-60).
+_DSV4_TRITON_DECODE_MAX_WAVES_MAX_ROWS = 64
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +201,8 @@ if _dsv4_triton_decode and get_platform().is_sm120:
         _dsv4_triton_decode = False
 
 SWA_WINDOW = 128
+# V4 paged KV row: 448 fp8 nope + 64 bf16 rope + 7 ue8m0 scales padded to 8.
+_DSV4_V4_BYTES_PER_TOKEN = 448 + 64 * 2 + 8
 DEFAULT_INDEX_TOPK = 512
 PAGE_INDEX_ALIGNED_SIZE = 64
 DSV4_CUTEDSL_H16_PREFILL_BACKEND = "cutedsl_h16"
@@ -4610,7 +4615,13 @@ class DeepseekV4AttnBackend(
             if (
                 get_platform().is_sm120
                 and _dsv4_triton_decode
-                and not self.is_dsv41
+                # Gate on pool layout, not model type: V4.1 on sm_120 still gets
+                # V4 pools, since the packed V4.1 layouts are SM100-only.
+                and k_cache_total_dim == _DSV4_V4_BYTES_PER_TOKEN
+                and (
+                    extra_k_cache is None
+                    or extra_total_dim == _DSV4_V4_BYTES_PER_TOKEN
+                )
                 and not forward_batch.forward_mode.is_extend_without_speculative()
             ):
                 # A prefill batch that failed the sparse-prefill gate must not
@@ -4644,6 +4655,12 @@ class DeepseekV4AttnBackend(
                     # 0 is the config's "choose for me"; the kernel's sentinel
                     # for that is the string "auto".
                     splits=_DSV4_TRITON_DECODE_SPLITS or "auto",
+                    fallback_max_waves=(
+                        _DSV4_TRITON_DECODE_MAX_WAVES
+                        if _DSV4_TRITON_DECODE_MAX_WAVES > 0
+                        and q3.shape[0] <= _DSV4_TRITON_DECODE_MAX_WAVES_MAX_ROWS
+                        else None
+                    ),
                 ).unsqueeze(1)
             elif get_platform().is_sm120:
                 from sglang.kernels.ops.attention.flash_mla_sm120 import (

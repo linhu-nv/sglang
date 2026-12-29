@@ -58,6 +58,9 @@ class DraftBlockResult(msgspec.Struct, frozen=True):
     vocab_shard: Optional[VocabShard] = None
     # The noise the block was drafted with; the sharded accept draws from it too.
     noise: Optional[DraftNoise] = None
+    # [bs] int32, nonzero where draft positions 1.. are a deterministic copy
+    # (dspark_suffix_draft): the accept uses a one-hot draft distribution there.
+    copy_rows: Optional[torch.Tensor] = None
 
 
 class DraftForwardResult(msgspec.Struct, frozen=True):
