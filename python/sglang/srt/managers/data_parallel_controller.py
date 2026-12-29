@@ -20,6 +20,7 @@ import signal
 import threading
 import time
 import traceback
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -121,11 +122,19 @@ class LoadBalanceMethod(Enum):
 
 
 class DPBudget:
-    def __init__(self, num_dp_ranks: int):
+    # Dispatches older than this are assumed visible in the rank's snapshot.
+    IN_FLIGHT_HORIZON_S = 1.0
+
+    def __init__(self, num_dp_ranks: int, track_in_flight: bool = False):
         self.num_dp_ranks = num_dp_ranks
         self.total_requests = [0] * num_dp_ranks
         self.total_tokens = [0] * num_dp_ranks
         self.last_timestamp = [0.0] * num_dp_ranks
+        # Per-rank wall-clock times of recent dispatches. A snapshot taken at
+        # time T cannot include requests dispatched after T, so those are
+        # added back on refresh instead of being dropped with the +1 heuristic.
+        self.track_in_flight = track_in_flight
+        self.in_flight: list[deque] = [deque() for _ in range(num_dp_ranks)]
 
     def update_budget(self, loads):
         """Update budget from shm snapshots, skipping stale reads."""
@@ -137,6 +146,13 @@ class DPBudget:
                 load.num_running_reqs + load.num_waiting_reqs
             )
             self.total_tokens[load.dp_rank] = load.num_total_tokens
+            if self.track_in_flight:
+                pending = self.in_flight[load.dp_rank]
+                horizon = max(load.timestamp, time.time() - self.IN_FLIGHT_HORIZON_S)
+                while pending and pending[0][0] <= horizon:
+                    pending.popleft()
+                self.total_requests[load.dp_rank] += len(pending)
+                self.total_tokens[load.dp_rank] += sum(t for _, t in pending)
 
     def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
         if method == LoadBalanceMethod.TOTAL_REQUESTS:
@@ -153,6 +169,8 @@ class DPBudget:
         # Increment the load of that worker by one as a heuristic
         self.total_requests[target_rank] += 1
         self.total_tokens[target_rank] += estimated_tokens
+        if self.track_in_flight:
+            self.in_flight[target_rank].append((time.time(), estimated_tokens))
         return target_rank
 
 
@@ -228,7 +246,29 @@ class DataParallelController:
             self.max_dp_size - self.launch_dp_size
         )
 
-        self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        # Decode + attn-DP + no radix cache: an external DP pick carries no
+        # prefix benefit, so balance by DPBudget (SGLANG_DECODE_IGNORE_ROUTED_DP_RANK).
+        self.ignore_routed_dp_rank = (
+            envs.SGLANG_DECODE_IGNORE_ROUTED_DP_RANK.get()
+            and get_disagg().disaggregation_mode == "decode"
+            and getattr(server_args, "disable_radix_cache", False)
+            and get_parallel().num_dp_ranks > 1
+            and self.load_balance_method
+            in (LoadBalanceMethod.TOTAL_REQUESTS, LoadBalanceMethod.TOTAL_TOKENS)
+        )
+        # (rid, bootstrap_room) -> rank, so retries of a redirected request
+        # reach the same scheduler (admission dedup lives there).
+        self._redirected_dp_ranks: OrderedDict = OrderedDict()
+        self._num_redirected = 0
+        self._num_routed_seen = 0
+        self.dp_budget = DPBudget(
+            get_parallel().num_dp_ranks, track_in_flight=self.ignore_routed_dp_rank
+        )
+        if self.ignore_routed_dp_rank:
+            logger.info(
+                "Decode DP controller ignores external routed_dp_rank and "
+                f"balances by {self.load_balance_method.name}"
+            )
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -908,19 +948,57 @@ class DataParallelController:
         target_rank = req.bootstrap_room % len(self.workers)
         sock_send(self.workers[target_rank], req)
 
+    _REDIRECT_CACHE_SIZE = 65536
+
+    def maybe_rebalance_routed_dp_rank(
+        self, req: Req, method: LoadBalanceMethod, estimated_tokens: int = 0
+    ) -> bool:
+        """Replace an external routed_dp_rank with a DPBudget pick (decode only)."""
+        if not self.ignore_routed_dp_rank or req.routed_dp_rank is None:
+            return False
+        key = (req.rid, req.bootstrap_room)
+        rank = self._redirected_dp_ranks.get(key)
+        if rank is None or rank not in self._active_workers:
+            rank = self.dp_budget.dispatch(method, estimated_tokens=estimated_tokens)
+            if rank not in self._active_workers or self.workers[rank] is None:
+                # Budget picked an inactive slot; keep the router's choice.
+                return False
+            self._redirected_dp_ranks[key] = rank
+            if len(self._redirected_dp_ranks) > self._REDIRECT_CACHE_SIZE:
+                self._redirected_dp_ranks.popitem(last=False)
+            self._num_routed_seen += 1
+            if rank != req.routed_dp_rank:
+                self._num_redirected += 1
+            if self._num_routed_seen % 1000 == 0:
+                logger.info(
+                    f"Decode DP rebalance: redirected {self._num_redirected}/"
+                    f"{self._num_routed_seen} externally routed requests"
+                )
+        req.routed_dp_rank = rank
+        if self.early_dp_register is not None:
+            self.early_dp_register.put(req, rank)
+        sock_send(self.workers[rank], req)
+        return True
+
     def total_requests_scheduler(self, req: Req):
+        if self.maybe_rebalance_routed_dp_rank(req, LoadBalanceMethod.TOTAL_REQUESTS):
+            return
         if self.maybe_external_dp_rank_routing(req):
             return
         target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
         sock_send(self.workers[target_worker], req)
 
     def total_tokens_scheduler(self, req: Req):
-        if self.maybe_external_dp_rank_routing(req):
-            return
         # input_embeds requests carry input_ids=None.
         estimated_tokens = (
             len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
         )
+        if self.maybe_rebalance_routed_dp_rank(
+            req, LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens
+        ):
+            return
+        if self.maybe_external_dp_rank_routing(req):
+            return
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )

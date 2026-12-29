@@ -52,6 +52,41 @@ for _mod, _fn in [
     )
 del _mod, _fn
 
+for _fn in (
+    "sparse_row_rs_push",
+    "sparse_row_rs_wait_reduce",
+    "sparse_row_rs_island_push",
+    "sparse_row_rs_island_proxy_reduce",
+    "sparse_row_rs_island_home_reduce",
+    "sparse_row_rs_island_push_packed",
+    "sparse_row_rs_island_proxy_reduce_packed",
+    "sparse_row_rs_island_home_reduce_packed",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.communication.sparse_row_rs:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(7, 0))}),
+        )
+    )
+del _fn
+
+for _fn in (
+    "sparse_row_dispatch_push",
+    "sparse_row_dispatch_proxy",
+    "sparse_row_dispatch_receive",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.communication.sparse_row_dispatch:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(7, 0))}),
+        )
+    )
+del _fn
+
 register_kernel(
     KernelSpec(
         op="communication.engram_gather_peer",

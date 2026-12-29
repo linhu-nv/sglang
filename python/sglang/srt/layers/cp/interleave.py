@@ -36,6 +36,7 @@ import torch
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import (
     BaseContextParallelMetadata,
     ContextParallelStrategy,
@@ -52,6 +53,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import async_h2d
 
 
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):
@@ -173,11 +175,19 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         metadata = forward_batch.attn_cp_metadata
         if metadata.moe_local_token_count is None:
             lengths = metadata.per_rank_logical_token or metadata.per_rank_actual_token
-            metadata.moe_local_token_count = torch.tensor(
-                lengths[self.cp_rank],
-                dtype=torch.int32,
-                device=forward_batch.input_ids.device,
-            )
+            if envs.SGLANG_OPT_PREFILL_CP_NO_HOST_SYNC.get():
+                # A pageable copy here waits for every kernel queued before it.
+                metadata.moe_local_token_count = async_h2d(
+                    lengths[self.cp_rank],
+                    dtype=torch.int32,
+                    device=forward_batch.input_ids.device,
+                )
+            else:
+                metadata.moe_local_token_count = torch.tensor(
+                    lengths[self.cp_rank],
+                    dtype=torch.int32,
+                    device=forward_batch.input_ids.device,
+                )
         return metadata.moe_local_token_count
 
     def can_apply(self, num_tokens: int, forward_batch) -> bool:

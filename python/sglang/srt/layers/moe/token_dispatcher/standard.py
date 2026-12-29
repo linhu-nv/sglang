@@ -4,15 +4,15 @@ from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.moe import map_local_topk_ids
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
+    get_dp_pad_row_bounds,
     get_local_dp_buffer,
     is_allocation_symmetric,
-    is_dp_max_padding,
-    mask_dp_pad_moe_topk_ids,
 )
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.base import (
@@ -22,15 +22,21 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
     DispatchOutput,
     DispatchOutputFormat,
 )
-from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutput, TopKOutputChecker
+from sglang.srt.layers.moe.topk import (
+    PremappedTopKOutput,
+    StandardTopKOutput,
+    TopKOutput,
+    TopKOutputChecker,
+)
 from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.runtime_context import get_lora, get_parallel
 from sglang.srt.utils.common import get_bool_env_var
-from sglang.srt.utils.device import get_device, is_hip
+from sglang.srt.utils.device import get_device, is_cuda, is_hip
 
+_is_cuda = is_cuda()
 _is_hip = is_hip()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 
@@ -183,6 +189,20 @@ class StandardDispatcher(BaseDispatcher):
             )
         return mapping
 
+    def _local_topk_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        if not (_MASK_DP_PAD_MOE and _is_cuda):
+            return _map_topk_ids_to_local_experts(topk_ids, self.local_expert_mapping)
+        # DP-attention MAX_LEN pad rows carry stale tokens whose routes pull extra
+        # experts into the grouped GEMM; -1 drops them (zero routed output).
+        bounds = get_dp_pad_row_bounds(topk_ids.shape[0])
+        dp_real_rows, dp_slot_rows = bounds if bounds is not None else (None, 0)
+        return map_local_topk_ids(
+            topk_ids.contiguous(),
+            self.local_expert_mapping,
+            dp_real_rows=dp_real_rows,
+            dp_slot_rows=dp_slot_rows,
+        )
+
     def dispatch(
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
     ) -> StandardDispatchOutput:
@@ -271,19 +291,13 @@ class StandardDispatcher(BaseDispatcher):
                     .to(device="cuda")
                 )
             elif not self.use_aiter_moe_runner:
-                if TopKOutputChecker.format_is_standard(topk_output):
-                    topk_ids_local = _map_topk_ids_to_local_experts(
-                        topk_output.topk_ids, self.local_expert_mapping
+                # Premapped ids arrive local with pad rows dropped (route-at-source dispatch).
+                if isinstance(topk_output, PremappedTopKOutput):
+                    pass
+                elif TopKOutputChecker.format_is_standard(topk_output):
+                    topk_output = topk_output._replace(
+                        topk_ids=self._local_topk_ids(topk_output.topk_ids)
                     )
-                    # Drop dp-attention MAX_LEN pad rows from the dispatch:
-                    # pad rows carry stale hidden through the router and
-                    # their expert outputs are discarded downstream — pure
-                    # wasted compute (and a masked-grouped-GEMM workspace
-                    # blow-up when they collide on the same top-k). -1 is the
-                    # drop sentinel both the triton and deep_gemm runners honor.
-                    if _MASK_DP_PAD_MOE and is_dp_max_padding():
-                        mask_dp_pad_moe_topk_ids(topk_ids_local)
-                    topk_output = topk_output._replace(topk_ids=topk_ids_local)
 
         return StandardDispatchOutput(
             hidden_states=hidden_states,

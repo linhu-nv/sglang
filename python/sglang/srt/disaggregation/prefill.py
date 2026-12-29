@@ -45,6 +45,11 @@ from sglang.srt.disaggregation.common.staging_buffer import (
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
+from sglang.srt.disaggregation.prefill_overlap_stats import (
+    PrefillOverlapStats,
+    ResultFirstPolicy,
+)
+from sglang.srt.disaggregation.prefill_sync_probe import PrefillSyncProbe
 from sglang.srt.disaggregation.utils import (
     CustomizedInfoError,
     KVClassType,
@@ -1051,11 +1056,25 @@ class SchedulerDisaggregationPrefillMixin:
         batch = None
         batch_result = None
         war_barrier_pending = False
+        overlap_stats = PrefillOverlapStats(enabled=get_parallel().tp_rank == 0)
+        sync_probe = PrefillSyncProbe(
+            first_launch=envs.SGLANG_DISAGG_PREFILL_SYNC_PROBE_FROM_LAUNCH.get(),
+            enabled=get_parallel().tp_rank == 0,
+        )
+        result_first_policy = ResultFirstPolicy(
+            enabled=envs.SGLANG_OPT_PREFILL_OVERLAP_RESULT_FIRST.get(),
+            ab_launches=envs.SGLANG_DEBUG_PREFILL_RESULT_FIRST_AB_LAUNCHES.get(),
+            log_switches=get_parallel().tp_rank == 0,
+        )
+        if result_first_policy.enabled and get_parallel().tp_rank == 0:
+            logger.info("Prefill overlap result-first: on")
 
         while True:
             if self.gracefully_exit:
                 break
             self.increment_scheduler_iterations()
+            # The oldest result was processed ahead of this pass's launch.
+            result_processed_first = False
 
             # A result wait takes new work only with continuous input polling.
             should_ingest_requests = (
@@ -1093,6 +1112,7 @@ class SchedulerDisaggregationPrefillMixin:
                 and self.pause_state.may_launch()
                 and not skip_batch_creation
             ):
+                sched_start = time.perf_counter()
                 # Get the next batch to run
                 plan = self.get_next_disagg_prefill_batch_to_run(
                     running_batch=self.running_batch,
@@ -1113,7 +1133,31 @@ class SchedulerDisaggregationPrefillMixin:
                 if batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
-                    batch_result = self.run_batch(batch)
+                    sched_end = time.perf_counter()
+                    if result_first_policy.applies(
+                        launched=overlap_stats.launched,
+                        has_pending_result=bool(self.result_queue),
+                        older_has_chunked_req=bool(self.result_queue)
+                        and self.result_queue[0][0].chunked_req is not None,
+                        waiting_queue_empty=not self.waiting_queue,
+                    ):
+                        # No backlog: send the older batch's KV now instead of
+                        # after this launch returns.
+                        self._process_oldest_prefill_result(
+                            overlap_stats, result_first=True
+                        )
+                        result_processed_first = True
+                    older_copy_done = (
+                        self.result_queue[-1][1].copy_done
+                        if self.result_queue
+                        else None
+                    )
+                    launch_start = time.perf_counter()
+                    older_running = (
+                        older_copy_done is not None and not older_copy_done.query()
+                    )
+                    with sync_probe.observe_forward():
+                        batch_result = self.run_batch(batch)
                     if self._war_barrier_is_coarse():
                         # Defer a whole-forward barrier past result processing: it and
                         # the transfer queue mutate no request in this forward (a
@@ -1121,11 +1165,20 @@ class SchedulerDisaggregationPrefillMixin:
                         war_barrier_pending = True
                     else:
                         self._apply_war_barrier()
+                    launch_end = time.perf_counter()
+                    overlap_stats.on_launch(
+                        result=batch_result,
+                        older_unprocessed=bool(self.result_queue),
+                        older_running=older_running,
+                        sched_s=sched_end - sched_start,
+                        launch_s=launch_end - launch_start,
+                        launch_end=launch_end,
+                    )
                     self.result_queue.append((batch.copy(), batch_result))
                 else:
                     batch_result = None
 
-            if self.last_batch:
+            if self.last_batch and not result_processed_first:
                 # L3 I/O (fenced on forward_stream) also makes the wait poll, so
                 # prefetch completions and write acks land during the forward.
                 pump_hicache = (
@@ -1163,9 +1216,7 @@ class SchedulerDisaggregationPrefillMixin:
                             )
                         self._yield_gil_if_needed()
                         continue
-                # Process the oldest batch result.
-                oldest_batch, oldest_batch_result = self.result_queue.popleft()
-                self.process_batch_result(oldest_batch, oldest_batch_result)
+                self._process_oldest_prefill_result(overlap_stats, result_first=False)
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
@@ -1185,6 +1236,23 @@ class SchedulerDisaggregationPrefillMixin:
             self.last_batch = batch
             waiting_for_batch_result = False
             self.invariant_checker.run(CheckPhase.BUSY, batch)
+
+    def _process_oldest_prefill_result(
+        self: Scheduler, overlap_stats: PrefillOverlapStats, *, result_first: bool
+    ) -> None:
+        oldest_batch, oldest_batch_result = self.result_queue.popleft()
+        wait_start = time.perf_counter()
+        if oldest_batch_result.copy_done is not None:
+            oldest_batch_result.copy_done.synchronize()
+        result_start = time.perf_counter()
+        self.process_batch_result(oldest_batch, oldest_batch_result)
+        overlap_stats.on_result(
+            result=oldest_batch_result,
+            result_first=result_first,
+            wait_start=wait_start,
+            wait_s=result_start - wait_start,
+            result_s=time.perf_counter() - result_start,
+        )
 
     def is_disagg_prefill_batch_result_ready(
         self: Scheduler,

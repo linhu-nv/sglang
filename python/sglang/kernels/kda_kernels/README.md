@@ -23,6 +23,7 @@ load Triton, CUTLASS, or compile a JIT extension.
 | Kimi-K3 fused Kimi Delta Attention decode on gfx950 | `kda_decode_gfx950.py`, `csrc/attention/kda_decode_gfx950.cu` | [sgl-project/sglang#45713](https://github.com/sgl-project/sglang/pull/45713) |
 | Qwen3.8 QSA packed-varlen decode on SM121 | `qwen38_qsa_sm121/` | [sgl-project/sglang#37500](https://github.com/sgl-project/sglang/pull/37500), merge commit `52fecfdf09`; see the package README |
 | Kimi Delta Attention chunked prefill on gfx950 | `kda_prefill_gfx950.py`, `csrc/attention/kda_prefill_gfx950.cu` | [sgl-project/sglang#45710](https://github.com/sgl-project/sglang/pull/45710) |
+| MoE local top-k ids with the DP-attention pad-row drop | `moe_dp_pad_local_ids_triton.py` | in-tree |
 
 For JIT kernels, the Python entry module and the corresponding source under
 `csrc/` move together. The shared `sglang.kernels.jit` loader remains build

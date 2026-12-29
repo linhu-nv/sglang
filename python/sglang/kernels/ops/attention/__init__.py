@@ -320,6 +320,18 @@ register_kernel(
         ),
     )
 )
+# Same contract as dsv4.triton_sparse_mla's paged-fp8 native decode arm; the DSv4
+# backend picks between the two by query rows and compress ratio.
+register_kernel(
+    KernelSpec(
+        op="attention.sparse_mla_verify_sm120",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsv4.sparse_mla_verify_sm120:sparse_mla_verify_sm120",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}
+        ),
+    )
+)
 register_kernel(
     KernelSpec(
         op="attention.get_block_table",

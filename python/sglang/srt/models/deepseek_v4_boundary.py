@@ -525,6 +525,8 @@ class MoeTransport(MoeRowTransport):
             and TokenAxis.ATTN_DP in rows.source.sharded - rows.compute.sharded,
             attn_scatter=not cp
             and TokenAxis.ATTN_TP in rows.compute.sharded - rows.source.sharded,
+            # DeepseekV4CudaDecoderLayer.forward hands transport.source_topk to the MoE.
+            sparse_dispatch=True,
         )
         self.sum_in_return = self.mlp_reduce_scatter and rows.group is not None
         self.return_moe_output = self.defers_sum = (

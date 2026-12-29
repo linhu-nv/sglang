@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import math
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -73,6 +74,7 @@ from sglang.srt.layers.attention.dsa.utils import (
 from sglang.srt.layers.attention.dsv4.b12x_wo_proj import (
     b12x_wo_proj_enabled,
     forward_b12x_wo_projection,
+    nvfp4_wo_b_input_bound,
     setup_b12x_wo_projection,
 )
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
@@ -120,6 +122,11 @@ from sglang.srt.layers.moe.utils import (
     uses_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.sm120_decode_nvfp4_proj import (
+    Nvfp4DecodeLinearMethod,
+    decode_nvfp4_proj_max_rows,
+    setup_nvfp4_linear,
+)
 from sglang.srt.layers.quantization.fp8_utils import (
     Mxfp8DenseGemmBackend,
     view_aiter_fused_rms_transposed_fp8_scale,
@@ -1101,6 +1108,9 @@ class MqaAttentionBase(nn.Module):
             and wo_a_fp8 is not False
         )
         self._b12x_wo_weights = None
+        # NVFP4 wo_b run after b12x's wo_a for up to _nvfp4_wo_b_max_rows rows (b12x_wo_proj).
+        self._nvfp4_wo_b = None
+        self._nvfp4_wo_b_max_rows = 0
         quantize_wo_a = fp8 or self.use_npu_arch35_mxfp8_wo_a or self.use_b12x_wo_proj
         if wo_a_keeps_quant_config is None:
             keep_source_quant = (
@@ -1593,6 +1603,28 @@ class MQALayer(MqaAttentionBase):
             self.indexer.compressor.fp4_cos = self.cos_cache[:, 0, 0, :]
             self.indexer.compressor.fp4_sin = self.sin_cache[:, 0, 0, :]
         return result
+
+    def setup_decode_nvfp4_wq_b(self, max_rows: int) -> bool:
+        """Serve wq_b as NVFP4 for up to max_rows rows. Its input is q_norm's output, so
+        |x| <= sqrt(q_lora_rank) * max|q_norm.weight| bounds the activation scale."""
+        if not isinstance(self.wq_b.quant_method, Fp8LinearMethod):
+            return False
+        k = self.q_lora_rank
+        q_norm_weight = self.q_norm.weight.detach().float()
+        bound = math.sqrt(k) * q_norm_weight.abs().max().item() * 1.01
+
+        def make_input(rows: int) -> torch.Tensor:
+            x = torch.randn(rows, k, device=q_norm_weight.device, dtype=torch.float32)
+            x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True)) * q_norm_weight
+            return x.to(torch.bfloat16)
+
+        return setup_nvfp4_linear(
+            self.wq_b,
+            name="wq_b",
+            act_amax_bound=bound,
+            make_input=make_input,
+            max_rows=max_rows,
+        )
 
     def setup_mega_attention(self) -> None:
         if not self.use_mega_attention:
@@ -3838,6 +3870,8 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 skip_shared_experts=transport.do_shared_local,
                 return_moe_output=transport.return_moe_output,
                 leave_output_sum=True,
+                source_topk=transport.source_topk,
+                source_operand=transport.source_operand,
             )
             return output.finish(hidden_states)
 
@@ -5371,10 +5405,34 @@ class DeepseekV4ForCausalLM(
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 
-        for module in self.modules():
-            if isinstance(module, MQALayer):
-                setup_b12x_wo_projection(module)
-                module.setup_mega_attention()
+        wq_b_nvfp4_rows = 0 if is_nextn else decode_nvfp4_proj_max_rows("wq_b")
+        wo_b_nvfp4_rows = 0 if is_nextn else decode_nvfp4_proj_max_rows("wo_b")
+        mqa_layers = [m for m in self.modules() if isinstance(m, MQALayer)]
+        for module in mqa_layers:
+            # The wo_b bound reads the raw wo_a weight, which the b12x setup releases.
+            wo_b_bound = (
+                nvfp4_wo_b_input_bound(module)
+                if wo_b_nvfp4_rows
+                and module.use_b12x_wo_proj
+                and module._b12x_wo_weights is None
+                else None
+            )
+            setup_b12x_wo_projection(module, nvfp4_wo_b_bound=wo_b_bound)
+            module.setup_mega_attention()
+            if wq_b_nvfp4_rows:
+                module.setup_decode_nvfp4_wq_b(wq_b_nvfp4_rows)
+        if wq_b_nvfp4_rows or wo_b_nvfp4_rows:
+            logger.info(
+                "nvfp4-proj: wq_b on %d/%d layers, wo_b on %d/%d layers, rows <= %d",
+                sum(
+                    isinstance(m.wq_b.quant_method, Nvfp4DecodeLinearMethod)
+                    for m in mqa_layers
+                ),
+                len(mqa_layers),
+                sum(m._nvfp4_wo_b is not None for m in mqa_layers),
+                len(mqa_layers),
+                max(wq_b_nvfp4_rows, wo_b_nvfp4_rows),
+            )
 
         if hasattr(self, "lm_head"):
             from sglang.srt.layers.logits_processor import (

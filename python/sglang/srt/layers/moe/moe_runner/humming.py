@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 from weakref import WeakValueDictionary
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.moe.ep_moe_kernels import (
@@ -103,6 +104,42 @@ class HummingRunnerOutput(RunnerOutput):
 @dataclass
 class HummingMoeQuantInfo(MoeQuantInfo):
     layer: torch.nn.Module
+
+
+class HummingMxfp8Input(msgspec.Struct, frozen=True):
+    """A pre-quantized w13 operand for the INDEXED GEMM, in the layout process_input writes:
+    ``q`` [M, K] float8_e4m3fn and ``scale`` [M, K / 128] int32 holding the e8m0 scales of
+    32-element groups, four per word, low byte first. Rows no top-k id points at may hold anything."""
+
+    q: torch.Tensor
+    scale: torch.Tensor
+
+
+def humming_mxfp8_operand_reject(layer: torch.nn.Module) -> str | None:
+    """Why ``layer``'s routed experts cannot take a HummingMxfp8Input, or None when they can:
+    humming INDEXED GEMM whose w13 input is dynamic-group e4m3 with e8m0 scales per 32."""
+    backend = layer.quant_method.get_moe_runner_backend(layer)
+    if backend is None or not backend.is_humming():
+        return "runner"
+    if get_standard_humming_moe_gemm_type() != HummingGemmType.INDEXED:
+        return "gemm_type"
+    meta = layer.humming_metas["w13"]
+    if not (
+        meta.a_dtype == dtypes.float8e4m3
+        and meta.input_quant_mode == InputQuantizationMode.DynamicGroup
+        and meta.input_scale_group_size == 32
+        and meta.as_dtype == dtypes.float8e8m0
+    ):
+        return "w13_input"
+    if _hadamard_block_size(layer, "w13") > 1:
+        return "hadamard"
+    return None
+
+
+def _hadamard_block_size(layer: torch.nn.Module, sublayer_name: str) -> int:
+    weight_schemas = getattr(layer, "weight_schemas", {})
+    weight_schema = weight_schemas.get(sublayer_name)
+    return getattr(weight_schema, "hadamard_block_size", 0) or 0
 
 
 def _humming_moe_runner_core_run_fake(
@@ -480,9 +517,7 @@ class HummingRunnerCore(MoeRunnerCore):
         return inputs, input_scale, input_scale_2
 
     def _get_hadamard_block_size(self, sublayer_name: str) -> int:
-        weight_schemas = getattr(self.layer, "weight_schemas", {})
-        weight_schema = weight_schemas.get(sublayer_name)
-        return getattr(weight_schema, "hadamard_block_size", 0) or 0
+        return _hadamard_block_size(self.layer, sublayer_name)
 
     def _use_fused_indexed_act_quant(self, gemm_type: HummingGemmType) -> bool:
         return (
@@ -932,12 +967,18 @@ def fused_experts_none_to_humming(
     topk_output = dispatch_output.topk_output
     topk_ids = topk_output.topk_ids
     topk_weights = topk_output.topk_weights
+    hidden_states_scale = None
+    pre_quant = dispatch_output.hidden_states_pre_quant
+    if isinstance(pre_quant, HummingMxfp8Input):
+        # The sparse dispatch delivered the w13 operand; hidden_states was never written.
+        hidden_states, hidden_states_scale = pre_quant.q, pre_quant.scale
 
     runner_input = HummingRunnerInput(
         hidden_states=hidden_states,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         gemm_type=get_standard_humming_moe_gemm_type(),
+        hidden_states_scale=hidden_states_scale,
     )
 
     # ``humming_moe_runner_core_run`` resolves the runner through
@@ -1102,12 +1143,17 @@ def pre_permute_standard_to_humming(
     topk_output = dispatch_output.topk_output
     topk_ids = topk_output.topk_ids
     topk_weights = topk_output.topk_weights
+    hidden_states_scale = None
+    pre_quant = dispatch_output.hidden_states_pre_quant
+    if isinstance(pre_quant, HummingMxfp8Input):
+        hidden_states, hidden_states_scale = pre_quant.q, pre_quant.scale
 
     return HummingRunnerInput(
         hidden_states=hidden_states,
         topk_weights=topk_weights,
         topk_ids=topk_ids.int(),
         gemm_type=get_standard_humming_moe_gemm_type(),
+        hidden_states_scale=hidden_states_scale,
     )
 
 

@@ -18,6 +18,7 @@ from typing import (
 )
 
 import msgspec
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -157,7 +158,7 @@ from sglang.srt.speculative.ragged_verify import (
     read_ragged_verify_mode,
 )
 from sglang.srt.utils import ceil_align, is_cuda, is_xpu
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, async_h2d_tensor
 
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
@@ -177,6 +178,10 @@ _dsv4_triton_sparse_prefill = envs.SGLANG_DSV4_TRITON_SPARSE_PREFILL.get()
 _dsv4_triton_union = envs.SGLANG_DSV4_TRITON_UNION.get()
 _dsv4_triton_decode = envs.SGLANG_DSV4_TRITON_DECODE.get()
 _DSV4_TRITON_DECODE_SPLITS = envs.SGLANG_DSV4_TRITON_DECODE_SPLITS.get()
+_dsv4_sm120_sparse_mla_cuda = envs.SGLANG_OPT_SM120_SPARSE_MLA_CUDA.get()
+_DSV4_TRITON_DECODE_MAX_WAVES = envs.SGLANG_OPT_SM120_NSA_NATIVE_MAX_WAVES.get()
+# Rows per rank up to which that fallback applies: the measured range (T=42-60).
+_DSV4_TRITON_DECODE_MAX_WAVES_MAX_ROWS = 64
 
 logger = logging.getLogger(__name__)
 
@@ -196,11 +201,52 @@ if _dsv4_triton_decode and get_platform().is_sm120:
             "e4m3 mma; falling back to the FlashInfer decode path."
         )
         _dsv4_triton_decode = False
+_dsv4_sm120_sparse_mla_cuda = _dsv4_sm120_sparse_mla_cuda and _dsv4_triton_decode
 
 SWA_WINDOW = 128
+# V4 paged KV row: 448 fp8 nope + 64 bf16 rope + 7 ue8m0 scales padded to 8.
+_DSV4_V4_BYTES_PER_TOKEN = 448 + 64 * 2 + 8
 DEFAULT_INDEX_TOPK = 512
 PAGE_INDEX_ALIGNED_SIZE = 64
 DSV4_CUTEDSL_H16_PREFILL_BACKEND = "cutedsl_h16"
+
+
+# Per compress ratio, ascending (min query rows, max_splits) steps for the CUDA kernel
+# `sparse_mla_verify_sm120`; below the first step the Triton arm's auto-split is faster,
+# since the CUDA grid is one CTA per query row. Measured on RTX 6000D under CUDA-graph
+# replay with `test_sparse_mla_verify_sm120.py --bench`; re-measure when either kernel changes.
+# Every ratio a layer can have is listed, so a new one fails here instead of silently staying on Triton.
+_SM120_SPARSE_MLA_CUDA_STEPS = {
+    0: ((60, 1),),
+    # Ratios 1/2 (DSV4.1) attend index_topk slots like ratio 4, through 256/128-row pages.
+    1: ((36, 4), (84, 1)),
+    2: ((36, 4), (84, 1)),
+    4: ((36, 4), (84, 1)),
+    128: ((24, 4),),
+}
+
+
+def _sm120_sparse_mla_cuda_max_splits(
+    *,
+    q: torch.Tensor,
+    compress_ratio: int,
+    swa_k_cache: torch.Tensor,
+    swa_page_size: int,
+    extra_k_cache: Optional[torch.Tensor],
+    extra_page_size: Optional[int],
+) -> int:
+    """max_splits for `sparse_mla_verify_sm120` on this call, or 0 to keep the Triton arm."""
+    max_splits = 0
+    for min_rows, splits in _SM120_SPARSE_MLA_CUDA_STEPS[compress_ratio]:
+        if q.shape[0] >= min_rows:
+            max_splits = splits
+    if not max_splits:
+        return 0
+    from sglang.kernels.ops.attention.dsv4.sparse_mla_verify_sm120 import supports
+
+    if not supports(q, swa_k_cache, swa_page_size, extra_k_cache, extra_page_size):
+        return 0
+    return max_splits
 
 
 def _use_dsv4_cutedsl_h16_forward(
@@ -1374,6 +1420,12 @@ class DeepseekV4AttnBackend(
         speculative_num_steps=0,
     ):
         super().__init__()
+        if _dsv4_sm120_sparse_mla_cuda:
+            # Logged here, not at import, so it lands after the worker configures logging.
+            logger.info(
+                "sm120-sparse-mla-cuda: on, (min_rows, max_splits) by compress ratio %s",
+                _SM120_SPARSE_MLA_CUDA_STEPS,
+            )
         self.model_runner = model_runner
         # Run at every KV store-location read; the DSpark deferred draft KV store
         # joins its forked write there (SGLANG_DSPARK_DEFER_CONTEXT_KV).
@@ -1454,6 +1506,9 @@ class DeepseekV4AttnBackend(
         self._bcg_tail_capacity: Optional[int] = None
         self._bcg_tail_buffers: Optional[tuple] = None
         self._bcg_tail_metadata: Dict[int, DSV4Metadata] = {}
+        # Early late-layer tails whose host-built CP layout is checked on the device.
+        self._host_tail_layout_checks_left = 4
+        self._host_tail_layouts_built = 0
         self._bcg_tail_num_token_non_padded: Optional[torch.Tensor] = None
         # Prefill CUDA graph source projection buffers per ratio, newest first.
         self._source_proj_bufs: Dict[int, list] = {}
@@ -2072,11 +2127,16 @@ class DeepseekV4AttnBackend(
                 contiguous_start=contiguous_start,
             )
         tail_lens = async_h2d(tail_lens_cpu, dtype=torch.int32, device=device)
-        cp_tail = (
-            self._late_layer_tail_cp_layout(forward_batch, token_indices, tail_lens)
-            if is_cp_active(forward_batch)
-            else None
-        )
+        if not is_cp_active(forward_batch):
+            cp_tail = None
+        elif envs.SGLANG_OPT_PREFILL_CP_NO_HOST_SYNC.get():
+            cp_tail = self._late_layer_tail_cp_layout_from_host(
+                forward_batch, token_indices, tail_lens_cpu
+            )
+        else:
+            cp_tail = self._late_layer_tail_cp_layout(
+                forward_batch, token_indices, tail_lens
+            )
 
         metadata = self.init_forward_metadata_prefill(
             max_seq_len=(
@@ -2176,6 +2236,80 @@ class DeepseekV4AttnBackend(
             metadata.low_ratio_k_slots = self.forward_metadata.low_ratio_k_slots
             metadata.low_ratio_index_plans = {}
         return metadata
+
+    def _late_layer_tail_cp_layout_from_host(
+        self,
+        forward_batch: ForwardBatch,
+        token_indices: torch.Tensor,
+        tail_lens_cpu: List[int],
+    ) -> dict:
+        """_late_layer_tail_cp_layout rebuilt from the host lengths: every tail
+        row is a request's last tail_len extend rows, so no device read-back."""
+        cp_rank = get_parallel().attn_cp_rank
+        cp_size = get_parallel().attn_cp_size
+        device = token_indices.device
+        extend_lens = np.asarray(forward_batch.extend_seq_lens_cpu, dtype=np.int64)
+        tail_lens = np.asarray(tail_lens_cpu, dtype=np.int64)
+        total = int(tail_lens.sum())
+        req = np.repeat(np.arange(tail_lens.shape[0], dtype=np.int64), tail_lens)
+        offs = np.arange(total, dtype=np.int64) - (np.cumsum(tail_lens) - tail_lens)[req]
+        host_indices = (np.cumsum(extend_lens) - tail_lens)[req] + offs
+        if self._host_tail_layout_checks_left > 0:
+            # The host rows must be late_layer_tail_layout's; checked on a few
+            # early forwards only, since the read-back waits on the device.
+            self._host_tail_layout_checks_left -= 1
+            if not np.array_equal(token_indices.cpu().numpy(), host_indices):
+                raise RuntimeError("late-layer tail host layout mismatch")
+        self._host_tail_layouts_built += 1
+        if self._host_tail_layouts_built % 200 == 0 and get_parallel().tp_rank == 0:
+            logger.info(
+                f"Prefill CP host tail layout: built={self._host_tail_layouts_built}"
+            )
+        owner = host_indices % cp_size
+        counts = np.bincount(owner, minlength=cp_size)
+        max_local = int(counts.max()) if total else 0
+        order = np.argsort(owner, kind="stable")
+        slot = np.empty(total, dtype=np.int64)
+        slot[order] = (
+            np.arange(total, dtype=np.int64)
+            - (np.cumsum(counts) - counts)[owner[order]]
+        )
+        local_rows = np.flatnonzero(owner == cp_rank)
+        pad_rows = max_local - int(counts[cp_rank])
+        # Give each rank distinct padding rows in the compact tail metadata.
+        pad_start = total + int((max_local - counts[:cp_rank]).sum())
+        local_metadata_rows = np.concatenate(
+            [local_rows, np.arange(pad_start, pad_start + pad_rows, dtype=np.int64)]
+        )
+        local_global_rows = host_indices[local_rows]
+
+        def to_device(values: np.ndarray) -> torch.Tensor:
+            return async_h2d_tensor(torch.from_numpy(values), device)
+
+        local_positions = torch.cat(
+            [
+                forward_batch.positions[to_device(local_global_rows)],
+                forward_batch.positions.new_zeros(pad_rows),
+            ]
+        )
+        cp_metadata = InterleaveContextParallelMetadata(
+            per_rank_actual_token=[max_local] * cp_size,
+            max_rank_len=[max_local] * cp_size,
+            total_seq_lens=total,
+            bs=forward_batch.batch_size,
+            per_rank_logical_token=counts.tolist(),
+            gather_index=to_device(owner * max_local + slot),
+            local_index=to_device(local_metadata_rows),
+        )
+        return dict(
+            cp_metadata=cp_metadata,
+            local_token_indices=to_device((local_global_rows - cp_rank) // cp_size),
+            local_positions=local_positions,
+            local_lens_cpu=np.bincount(
+                req[local_rows], minlength=forward_batch.batch_size
+            ).tolist(),
+            pad_rows=pad_rows,
+        )
 
     def _late_layer_tail_cp_layout(
         self,
@@ -4446,6 +4580,7 @@ class DeepseekV4AttnBackend(
             swa_k_cache = token_to_kv_pool.get_swa_key_buffer_radix(layer_id)
 
             extra_k_cache, extra_indices, extra_topk_lengths = None, None, None
+            extra_page_size = None
             if compress_ratio != 0:
                 extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
                 extra_indices = core_attn_metadata.sparse_page_indices(compress_ratio)
@@ -4610,7 +4745,13 @@ class DeepseekV4AttnBackend(
             if (
                 get_platform().is_sm120
                 and _dsv4_triton_decode
-                and not self.is_dsv41
+                # Gate on pool layout, not model type: V4.1 on sm_120 still gets
+                # V4 pools, since the packed V4.1 layouts are SM100-only.
+                and k_cache_total_dim == _DSV4_V4_BYTES_PER_TOKEN
+                and (
+                    extra_k_cache is None
+                    or extra_total_dim == _DSV4_V4_BYTES_PER_TOKEN
+                )
                 and not forward_batch.forward_mode.is_extend_without_speculative()
             ):
                 # A prefill batch that failed the sparse-prefill gate must not
@@ -4627,6 +4768,37 @@ class DeepseekV4AttnBackend(
                 sink = attn_sink
                 if sink is not None and sink.shape[0] != q3.shape[1]:
                     sink = sink[: q3.shape[1]].contiguous()
+                cuda_max_splits = (
+                    _sm120_sparse_mla_cuda_max_splits(
+                        q=q3,
+                        compress_ratio=compress_ratio,
+                        swa_k_cache=swa_k_cache,
+                        swa_page_size=swa_kv_page_size,
+                        extra_k_cache=extra_k_cache,
+                        extra_page_size=extra_page_size,
+                    )
+                    if _dsv4_sm120_sparse_mla_cuda
+                    else 0
+                )
+                if cuda_max_splits:
+                    from sglang.kernels.ops.attention.dsv4.sparse_mla_verify_sm120 import (
+                        sparse_mla_verify_sm120,
+                    )
+
+                    return sparse_mla_verify_sm120(
+                        q3,
+                        swa_k_cache,
+                        swa_page_indices,
+                        self.softmax_scale,
+                        swa_kv_page_size,
+                        extra_cache=extra_k_cache,
+                        extra_indices=extra_indices,
+                        extra_page_size=extra_page_size,
+                        extra_topk_length=extra_topk_lengths,
+                        attn_sink=sink,
+                        topk_length=swa_topk_lengths,
+                        max_splits=cuda_max_splits,
+                    )
                 o = sparse_mla_prefill_paged_fp8_native(
                     q3,
                     swa_k_cache,
@@ -4644,6 +4816,12 @@ class DeepseekV4AttnBackend(
                     # 0 is the config's "choose for me"; the kernel's sentinel
                     # for that is the string "auto".
                     splits=_DSV4_TRITON_DECODE_SPLITS or "auto",
+                    fallback_max_waves=(
+                        _DSV4_TRITON_DECODE_MAX_WAVES
+                        if _DSV4_TRITON_DECODE_MAX_WAVES > 0
+                        and q3.shape[0] <= _DSV4_TRITON_DECODE_MAX_WAVES_MAX_ROWS
+                        else None
+                    ),
                 ).unsqueeze(1)
             elif get_platform().is_sm120:
                 from sglang.kernels.ops.attention.flash_mla_sm120 import (

@@ -268,6 +268,60 @@ def reg_all_to_all_single(
     group._all_to_all_single(output, input)
 
 
+def _build_sparse_row_reduce_scatter(
+    *, cpu_group, device, world_size: int, reference, rank_in_group: int
+):
+    """The sparse MoE-combine handle, or None (every rank agrees) when it cannot run here."""
+    from sglang.srt.distributed.device_communicators.sparse_row_reduce_scatter import (
+        SparseRowReduceScatter,
+        set_sparse_combine_status,
+    )
+
+    try:
+        return SparseRowReduceScatter(
+            cpu_group,
+            device,
+            world_size,
+            max_rows_per_rank=reference.max_rows_per_rank,
+            reference=reference,
+            use_island=envs.SGLANG_OPT_SM120_MOE_SPARSE_COMBINE_ISLAND.get(),
+        )
+    except Exception as exc:  # noqa: BLE001 - the b12x path stays in use
+        set_sparse_combine_status(f"off ({type(exc).__name__})")
+        if rank_in_group == 0:
+            logger.warning("[moe-sparse-combine] DISABLED, keeping b12x: %s", exc)
+        return None
+
+
+def _build_sparse_row_dispatch(
+    *, cpu_group, device, world_size: int, reference, rank_in_group: int
+):
+    """The sparse MoE-dispatch handle, or None (every rank agrees) when it cannot run here."""
+    from sglang.srt.distributed.device_communicators.sparse_row_dispatch import (
+        SparseRowDispatch,
+        failure_status,
+        set_sparse_dispatch_status,
+    )
+
+    try:
+        return SparseRowDispatch(
+            cpu_group,
+            device,
+            world_size,
+            reference=reference,
+            admit_from=envs.SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH_MIN_ROWS.get(),
+            fp4_payload=envs.SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH_FP4.get(),
+            small_rows=envs.SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH_SMALL_ROWS.get(),
+            draft=envs.SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH_NEXTN.get(),
+        )
+    except Exception as exc:  # noqa: BLE001 - the b12x path stays in use
+        # Report the cause in the status shown on the decode log line.
+        set_sparse_dispatch_status(failure_status(exc))
+        if rank_in_group == 0:
+            logger.warning("[moe-sparse-dispatch] DISABLED, keeping b12x: %s", exc)
+        return None
+
+
 class GroupCoordinator:
     """
     PyTorch ProcessGroup wrapper for a group of processes.
@@ -560,6 +614,11 @@ class GroupCoordinator:
             )
 
         self._b12x_twoshot_handle = None
+        self._sparse_rs_handle = None
+        self._sparse_dispatch_handle = None
+        self._sparse_rs_in_reduce_scatterv = (
+            envs.SGLANG_OPT_SM120_MOE_SPARSE_COMBINE_RSV.get()
+        )
         if (
             envs.SGLANG_OPT_SM120_B12X_TWOSHOT.get()
             and self.world_size == 8
@@ -580,6 +639,22 @@ class GroupCoordinator:
                     max_rows_per_rank=envs.SGLANG_OPT_SM120_B12X_TWOSHOT_MAX_ROWS.get(),
                     two_island_min_rows=envs.SGLANG_OPT_SM120_B12X_TWOSHOT_2ISLAND_MIN_ROWS.get(),
                 )
+                if envs.SGLANG_OPT_SM120_MOE_SPARSE_COMBINE.get():
+                    self._sparse_rs_handle = _build_sparse_row_reduce_scatter(
+                        cpu_group=self.cpu_group,
+                        device=self.device,
+                        world_size=self.world_size,
+                        reference=self._b12x_twoshot_handle,
+                        rank_in_group=self.rank_in_group,
+                    )
+                if envs.SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH.get():
+                    self._sparse_dispatch_handle = _build_sparse_row_dispatch(
+                        cpu_group=self.cpu_group,
+                        device=self.device,
+                        world_size=self.world_size,
+                        reference=self._b12x_twoshot_handle,
+                        rank_in_group=self.rank_in_group,
+                    )
 
         # Create communicator for other hardware backends
         from sglang.srt.distributed.device_communicators.hpu_communicator import (
@@ -1228,6 +1303,41 @@ class GroupCoordinator:
         handle.reduce_scatter(output, inp)
         return True
 
+    def reduce_scatter_tensor_sparse_rows(
+        self, output: torch.Tensor, input: torch.Tensor
+    ) -> None:
+        """reduce_scatter_tensor for an input whose rows are mostly exact zeros.
+
+        Callers must separate two calls with a collective every rank enters (the
+        sparse path reuses one receive buffer; see sparse_row_rs.cuh).
+        """
+        if not self._maybe_sparse_rows_reduce_scatter(output, input):
+            self.reduce_scatter_tensor(output, input)
+
+    def _maybe_sparse_rows_reduce_scatter(
+        self, output: torch.Tensor, input: torch.Tensor
+    ) -> bool:
+        handle = self._sparse_rs_handle
+        if handle is None:
+            return False
+        m_local = output.shape[0]
+        if not (
+            self._get_b12x_twoshot(input) is not None
+            and 0 < m_local <= handle.max_rows_per_rank
+            and input.shape[0] == m_local * self.world_size
+            and input.is_contiguous()
+            and output.is_contiguous()
+            and output.dtype == torch.bfloat16
+        ):
+            return handle.decline()
+        return handle.reduce_scatter(output, input)
+
+    def sparse_row_dispatch_handle(self):
+        """The MoE sparse-dispatch handle (SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH), or None."""
+        if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
+            return None
+        return self._sparse_dispatch_handle
+
     def _maybe_b12x_all_gather(
         self, output: torch.Tensor, inp: torch.Tensor
     ) -> bool:
@@ -1370,7 +1480,11 @@ class GroupCoordinator:
         input_: torch.Tensor,
         output: Optional[torch.Tensor] = None,
         sizes: Optional[List[int]] = None,
+        *,
+        rows_mostly_zero: bool = False,
     ) -> torch.Tensor:
+        """``rows_mostly_zero``: as in reduce_scatter_tensor_sparse_rows, whose contract
+        (a collective every rank enters between two calls) the caller then owes."""
         world_size = self.world_size
 
         if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
@@ -1395,6 +1509,13 @@ class GroupCoordinator:
                 assert output.shape == output_shape
 
             equal_sizes = sizes is None or len(set(sizes)) == 1
+            if (
+                equal_sizes
+                and rows_mostly_zero
+                and self._sparse_rs_in_reduce_scatterv
+                and self._maybe_sparse_rows_reduce_scatter(output, input_)
+            ):
+                return output
             if equal_sizes and self._maybe_b12x_reduce_scatter(output, input_):
                 return output
             pynccl_comm.reduce_scatter(
@@ -2206,6 +2327,12 @@ class GroupCoordinator:
     def destroy(self):
         # Must precede destroy_process_group(): FlashInfer's workspace and b12x
         # PCIe runtimes run teardown collectives on the group they were built with.
+        if getattr(self, "_sparse_dispatch_handle", None) is not None:
+            self._sparse_dispatch_handle.close()
+            self._sparse_dispatch_handle = None
+        if getattr(self, "_sparse_rs_handle", None) is not None:
+            self._sparse_rs_handle.close()
+            self._sparse_rs_handle = None
         if getattr(self, "_b12x_twoshot_handle", None) is not None:
             self._b12x_twoshot_handle.close()
             self._b12x_twoshot_handle = None

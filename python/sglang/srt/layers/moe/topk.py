@@ -362,6 +362,13 @@ class StandardTopKOutput(NamedTuple):
         return TopKOutputFormat.STANDARD
 
 
+class PremappedTopKOutput(StandardTopKOutput):
+    """Standard top-k whose ids are already this EP rank's local expert slots
+    (-1 for experts held elsewhere and for dropped rows), so dispatch must not map them again."""
+
+    __slots__ = ()
+
+
 # Standard top-k output plus the FlashInfer routed-MoE packed ids that
 # ``moe_fused_gate`` writes; a separate type keeps the 3-tuple unpack valid.
 class StandardTopKOutputPacked(NamedTuple):

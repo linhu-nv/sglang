@@ -799,6 +799,15 @@ class Envs:
     SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING = EnvBool(False)
     # Opt-in: drain HiCache L3 events while a prefill forward result is pending.
     SGLANG_DISAGG_PREFILL_POLL_HICACHE_WHILE_WAITING = EnvBool(False)
+    # Diagnostic: from this overlap-loop launch on (0 = off), log where the PD
+    # prefill forward blocks the scheduler thread (sync sites, stack samples).
+    SGLANG_DISAGG_PREFILL_SYNC_PROBE_FROM_LAUNCH = EnvInt(0)
+    # PD prefill overlap loop: when the next batch leaves the waiting queue empty,
+    # finish the older batch (KV send) before launching it, not after.
+    SGLANG_OPT_PREFILL_OVERLAP_RESULT_FIRST = EnvBool(False)
+    # Debug: with result-first on, turn it on and off in alternate windows of this
+    # many launches, starting on (0 = always on), for a same-run A/B.
+    SGLANG_DEBUG_PREFILL_RESULT_FIRST_AB_LAUNCHES = EnvInt(0)
     # Override NVML Confidential Computing autodetection. None = autodetect.
     SGLANG_FORCE_CONFIDENTIAL_COMPUTE = EnvBool(None)
 
@@ -865,6 +874,10 @@ class Envs:
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
+    # PD decode with attn-DP and no radix cache: ignore an external routed_dp_rank
+    # (e.g. a KV-aware router's pick, which carries no prefix benefit there) and
+    # balance by DPBudget instead. Retries of a redirected request stay sticky.
+    SGLANG_DECODE_IGNORE_ROUTED_DP_RANK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
     # Deferred decode-side KV release: on abort, hold an in-flight request's KV
     # pages/slot until the prefill acks the transfer drained, or the timeout
@@ -1503,6 +1516,15 @@ class Envs:
     # Candidate-list splits for that path. 0 = choose host-side from the batch
     # and candidate count; 1 = the unsplit kernel, bit for bit.
     SGLANG_DSV4_TRITON_DECODE_SPLITS = EnvInt(0)
+    # On sm_120, serve that path's 64-head calls with the CUDA kernel
+    # `sparse_mla_verify_sm120` (same math, one KV gather per token instead of
+    # one per 16-head tile) wherever it measured faster, by query rows and
+    # compress ratio. Needs SGLANG_DSV4_TRITON_DECODE; off keeps Triton.
+    SGLANG_OPT_SM120_SPARSE_MLA_CUDA = EnvBool(False)
+    # Prefill CP (interleave): build the late-layer tail layout and the MoE
+    # local-row bound from host lengths with async copies, so the forward never
+    # waits on the device and the overlap scheduler can run a batch ahead.
+    SGLANG_OPT_PREFILL_CP_NO_HOST_SYNC = EnvBool(False)
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page
     # layout. The scheduler continues to allocate 256-token logical pages.
     SGLANG_OPT_SM120_DIRECT_SWA_KV = EnvBool(False)
@@ -1512,6 +1534,35 @@ class Envs:
     SGLANG_OPT_SM120_B12X_TWOSHOT_MAX_ROWS = EnvInt(128)
     # Min per-rank rows to switch 8-GPU PCIe TwoShot to 2-island (4x2) hierarchy; 0 disables.
     SGLANG_OPT_SM120_B12X_TWOSHOT_2ISLAND_MIN_ROWS = EnvInt(0)
+    # MoE combine (attention DP x EP8, b12x on): push only the nonzero routed-partial rows over
+    # cudaIpc instead of the b12x reduce-scatter, per row count where startup timing shows a win.
+    SGLANG_OPT_SM120_MOE_SPARSE_COMBINE = EnvBool(False)
+    # With SGLANG_OPT_SM120_MOE_SPARSE_COMBINE: also measure the 2-island sparse tree (2x4 ranks,
+    # one socket crossing per row) and use whichever of b12x / flat / island is fastest per row count.
+    SGLANG_OPT_SM120_MOE_SPARSE_COMBINE_ISLAND = EnvBool(False)
+    # With SGLANG_OPT_SM120_MOE_SPARSE_COMBINE: let the equal-slot DP reduce_scatterv combine (EP size ==
+    # attention DP size, the decode default) take the sparse path; off, those calls go straight to b12x.
+    SGLANG_OPT_SM120_MOE_SPARSE_COMBINE_RSV = EnvBool(False)
+    # Wire format of the island sparse combine's rows: "fp8" (e4m3 per row, 5124 B), "nvfp4" (e2m1, e4m3
+    # per 16, fp32 per row; 2884 B) or "mxfp6" (e2m3, e8m0 per 32; 4004 B). The 4- and 6-bit payloads are
+    # lossy on the MoE output; a failed startup self-check falls back to fp8.
+    SGLANG_OPT_SM120_MOE_SPARSE_COMBINE_PAYLOAD = EnvStr("fp8")
+    # MoE dispatch (attention DP x EP8, b12x 2-island on): each rank routes its own rows and pushes
+    # a row only to the ranks owning one of its experts, per row count where startup timing shows a win.
+    SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH = EnvBool(False)
+    # Debug floor for SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH: > 0 admits every row count from this value up,
+    # whatever the startup timing says, so a low-load correctness check runs the sparse path. 0: timing decides.
+    SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH_MIN_ROWS = EnvInt(0)
+    # With SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH: remote rows cross as NVFP4 (e2m1, e4m3 per 16, fp32 per row;
+    # 2880 B instead of 5120 B) and arrive as humming's MXFP8 w13 operand, skipping its input quantization.
+    # Lossy (4-bit activations on remote rows); layers whose w13 input is not MXFP8 keep the FP8 payload.
+    SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH_FP4 = EnvBool(False)
+    # With SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH: also admit the DSpark draft (nextn) MoE stages, which
+    # otherwise keep the b12x all-gather; their routing (128 experts, top-3) is self-checked at startup.
+    SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH_NEXTN = EnvBool(False)
+    # With SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH: also time, check and admit row counts per rank below the
+    # b12x 2-island minimum (12-72 buckets; b12x runs one flat 8-rank TwoShot there), timing the payload in use.
+    SGLANG_OPT_SM120_MOE_SPARSE_DISPATCH_SMALL_ROWS = EnvBool(False)
     # Fuse clamped-SiLU activation + MXFP8 quantization + EP scatter in Humming INDEXED MoE.
     SGLANG_OPT_SM120_HUMMING_FUSED_ACT_QUANT = EnvBool(False)
     # Overlap local DP shared experts on a dedicated CUDA stream across DP gather + routed MoE.
@@ -1520,6 +1571,25 @@ class Envs:
     SGLANG_OPT_SM120_DEEPGEMM_CANDIDATE_DECODE = EnvBool(False)
     # Use b12x.gemm.wo_projection (fused inv_rope + MXFP8 wo_a + wo_b) on SM120 MQALayer.
     SGLANG_OPT_SM120_B12X_WO_PROJ = EnvBool(False)
+    # With SGLANG_OPT_SM120_B12X_WO_PROJ: rows up to this count run a second wo plan sized for them
+    # (b12x picks its GEMM tiles from the plan's row capacity); 0 keeps the single 384-row plan.
+    SGLANG_OPT_SM120_B12X_WO_DECODE_MAX_TOKENS = EnvInt(0)
+    # SM12x b12x MXFP8 dense linears: profile FlashInfer's tactics per (N, K) at load and run the
+    # winner for 17-64 rows (bitwise equal: tactics differ only in output tile); off pins the default.
+    SGLANG_OPT_SM120_MXFP8_DECODE_TACTIC = EnvBool(False)
+    # With SGLANG_OPT_SM120_MXFP8_DECODE_TACTIC: largest row count (<= 256) served by the tuned
+    # tactic; 64 tunes FlashInfer's M buckets 32/64, up to 256 adds buckets 128 and 256.
+    SGLANG_OPT_SM120_MXFP8_DECODE_TACTIC_MAX_ROWS = EnvInt(64)
+    # SM120: serve the DeepSeek-V4 target's wq_b and wo_b as NVFP4 W4A4 (FP8 weights requantized at
+    # load, static activation global scales from weight-derived bounds) for row counts up to MAX_ROWS.
+    SGLANG_OPT_SM120_DECODE_NVFP4_PROJ = EnvBool(False)
+    # With SGLANG_OPT_SM120_DECODE_NVFP4_PROJ: largest row count served by NVFP4; larger inputs keep FP8.
+    SGLANG_OPT_SM120_DECODE_NVFP4_PROJ_MAX_ROWS = EnvInt(384)
+    # With SGLANG_OPT_SM120_DECODE_NVFP4_PROJ: which projections run NVFP4 (subset of wq_b,wo_b).
+    SGLANG_OPT_SM120_DECODE_NVFP4_PROJ_TARGETS = EnvTuple(("wq_b", "wo_b"))
+    # SM120 native sparse-MLA decode of <= 64 rows per rank: when the default one-wave cap leaves
+    # a call unsplit, split it across up to this many waves of resident blocks; 0 keeps it unsplit.
+    SGLANG_OPT_SM120_NSA_NATIVE_MAX_WAVES = EnvInt(0)
     # Compute target lm_head projection in per-row FP8 via torch._scaled_mm.
     SGLANG_OPT_SM120_TARGET_FP8_LM_HEAD = EnvBool(False)
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
@@ -1604,11 +1674,9 @@ class Envs:
     # Wide-DP eager prefill uses compact routing storage; masked storage scales
     # with num_local_experts and can OOM on skewed batches.
     SGLANG_OPT_DG_COMPACT_EAGER = EnvBool(False)
-    # Drop dp-attention MAX_LEN pad rows from MoE dispatch (StandardDispatcher
-    # post-translation topk_ids -> -1): pad rows otherwise run the router on
-    # stale hidden values and burn expert compute whose outputs are discarded;
-    # colliding pad top-ks also inflate the DeepGEMM masked-GEMM workspace to
-    # OOM at saturation.  Capture-safe (reads only global_num_tokens_gpu).
+    # Drop DP-attention MAX_LEN pad rows from StandardDispatcher's routed MoE (local
+    # topk ids -> -1) in decode CUDA graphs, which read per-rank real rows the runner
+    # stages before each replay (runner_utils/dp_real_rows.py); eager keeps every row.
     SGLANG_OPT_MASK_DP_PAD_MOE = EnvBool(False)
     SGLANG_JIT_DEEPGEMM_PRECOMPILE = EnvBool(True)
     SGLANG_JIT_DEEPGEMM_FAST_WARMUP = EnvBool(False)

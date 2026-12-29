@@ -12,6 +12,12 @@ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 import msgspec
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.distributed.device_communicators.sparse_row_dispatch import (
+    get_sparse_dispatch_status,
+)
+from sglang.srt.distributed.device_communicators.sparse_row_reduce_scatter import (
+    get_sparse_combine_status,
+)
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import EPLB_BALANCEDNESS_WINDOW_SIZES
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -279,6 +285,10 @@ class SchedulerMetricsReporter:
         # Basic stats
         self.forward_ct_decode = 0
         self.num_generated_tokens = 0
+        self._dp_skew_sum_max = 0.0
+        self._dp_skew_sum_mean = 0.0
+        self._dp_skew_steps = 0
+        self._dp_skew_last = None
         self.last_decode_stats_tic = time.perf_counter()
         self.last_prefill_stats_tic = time.perf_counter()
         self.last_gen_throughput: float = 0.0
@@ -912,6 +922,17 @@ class SchedulerMetricsReporter:
     ):
         batch = running_batch or self.scheduler.running_batch
 
+        # Per-step attn-DP load skew: the DP-MoE gather/collectives and the
+        # MoE GEMMs are sized by the busiest rank, not the mean one.
+        dp_tokens = getattr(batch, "global_num_tokens", None)
+        if dp_tokens is not None and len(dp_tokens) > 1:
+            dp_max = max(dp_tokens)
+            if dp_max > 0:
+                self._dp_skew_sum_max += dp_max
+                self._dp_skew_sum_mean += sum(dp_tokens) / len(dp_tokens)
+                self._dp_skew_steps += 1
+                self._dp_skew_last = dp_tokens
+
         # Every-iteration work: realtime token counting + status logger
         if self.current_scheduler_metrics_enabled:
             decode_tokens = num_generated_tokens
@@ -1041,6 +1062,25 @@ class SchedulerMetricsReporter:
             msg += (
                 f"waiting-image-req: {len(self.scheduler.mm_receiver.waiting_list)}, "
             )
+
+        if self._dp_skew_steps > 0 and self._dp_skew_sum_mean > 0:
+            msg += (
+                f"dp-skew max/mean: "
+                f"{self._dp_skew_sum_max / self._dp_skew_sum_mean:.3f} "
+                f"(avg max {self._dp_skew_sum_max / self._dp_skew_steps:.1f}, "
+                f"avg mean {self._dp_skew_sum_mean / self._dp_skew_steps:.1f}, "
+                f"last {list(self._dp_skew_last)}), "
+            )
+            self._dp_skew_sum_max = 0.0
+            self._dp_skew_sum_mean = 0.0
+            self._dp_skew_steps = 0
+
+        sparse_combine = get_sparse_combine_status()
+        if sparse_combine:
+            msg += f"moe-sparse-combine: {sparse_combine}, "
+        sparse_dispatch = get_sparse_dispatch_status()
+        if sparse_dispatch:
+            msg += f"moe-sparse-dispatch: {sparse_dispatch}, "
 
         msg += (
             f"{self._graph_backend_label}: {can_run_cuda_graph}, "

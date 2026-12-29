@@ -133,6 +133,17 @@ register_kernel(
     )
 )
 
+# Global -> local expert ids fused with the DP-attention MAX_LEN pad-row drop. One
+# launch replaces the four of the torch map (clamp, index, lt, where).
+register_kernel(
+    KernelSpec(
+        op="moe.map_local_topk_ids",
+        backend=KernelBackend.KDA,
+        target="sglang.kernels.kda_kernels.moe_dp_pad_local_ids_triton:map_local_topk_ids",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 
 def moe_align_block_size(
     topk_ids: torch.Tensor,
@@ -190,7 +201,20 @@ def topk_softmax(
     )
 
 
-__all__ = ["moe_align_block_size", "topk_softmax"]
+def map_local_topk_ids(
+    topk_ids: torch.Tensor,
+    local_expert_mapping: torch.Tensor,
+    dp_real_rows: Optional[torch.Tensor] = None,
+    dp_slot_rows: int = 0,
+) -> torch.Tensor:
+    """Local expert slots of ``topk_ids`` (``-1`` drops a route); with
+    ``dp_real_rows``, also drops every row past its DP slot's real count."""
+    return get_kernel("moe.map_local_topk_ids", KernelBackend.KDA)(
+        topk_ids, local_expert_mapping, dp_real_rows, dp_slot_rows
+    )
+
+
+__all__ = ["map_local_topk_ids", "moe_align_block_size", "topk_softmax"]
 
 
 # Triton kernels migrated from srt/layers/moe (RFC #29630, Phase 2.5);

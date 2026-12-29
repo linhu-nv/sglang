@@ -1040,12 +1040,124 @@ def can_serve_block_fp8_as_mxfp8(
     return not resolve_block_fp8_mxfp8_backend().is_unsupported()
 
 
+# Rows for which the SM12x b12x MXFP8 linear runs the tactic FlashInfer's tuner picked at
+# load (SGLANG_OPT_SM120_MXFP8_DECODE_TACTIC); the default tactic stays pinned elsewhere.
+# Tactics differ only in output tile shape, so the result is bitwise equal; a startup
+# self-check compares tuned and pinned outputs per shape and bucket and keeps the pinned
+# default for any shape where they differ.
+_B12X_TUNED_MIN_ROWS = 17
+# (FlashInfer M bucket, rows tuned for it): M <= 256 rounds up to a power of two, so
+# 17-32 rows look up bucket 32, 33-64 bucket 64, 65-128 bucket 128 and 129-256 bucket 256.
+_B12X_TUNE_BUCKETS = ((32, 18), (64, 36), (128, 112), (256, 144))
+# Rows the bitwise self-check runs per bucket (low end, middle, the tuned row count).
+_B12X_CHECK_ROWS = {32: (17, 24, 32), 64: (33, 48, 64), 128: (65, 96, 128), 256: (129, 144, 192)}
+_B12X_TUNED_SHAPES: set = set()
+_B12X_TUNED_SHAPES_LOGGED: set = set()
+
+
+def _b12x_tuned_max_rows() -> int:
+    return max(
+        _B12X_TUNED_MIN_ROWS - 1,
+        min(envs.SGLANG_OPT_SM120_MXFP8_DECODE_TACTIC_MAX_ROWS.get(), 256),
+    )
+
+
+def _b12x_m_bucket(rows: int) -> int:
+    return 1 << max(rows - 1, 0).bit_length()
+
+
+def tune_b12x_mxfp8_decode(weight: torch.Tensor, weight_scale: torch.Tensor) -> None:
+    """Profile FlashInfer's b12x MXFP8 tactics for this (N, K) at decode row counts,
+    once per shape; later calls in that row range look the winner up."""
+    if not envs.SGLANG_OPT_SM120_MXFP8_DECODE_TACTIC.get():
+        return
+    n, k = weight.shape
+    key = (weight.device, n, k)
+    if k % 128 != 0 or key in _B12X_TUNED_SHAPES:
+        return
+    max_rows = _b12x_tuned_max_rows()
+    buckets = [
+        (bucket, rows)
+        for bucket, rows in _B12X_TUNE_BUCKETS
+        if bucket // 2 < max_rows  # the bucket holds a served row count
+    ]
+    if not buckets:
+        return
+    from flashinfer.autotuner import autotune
+
+    try:
+        for _, rows in buckets:
+            x = torch.randn(rows, k, dtype=torch.bfloat16, device=weight.device)
+            with autotune(True):
+                flashinfer_mxfp8_blockscaled_linear(
+                    x, weight, weight_scale, backend="b12x", pin_tactic=False
+                )
+        # Bitwise self-check: the tuned tactic must reproduce the pinned default.
+        checked = []
+        for bucket, _ in buckets:
+            for rows in _B12X_CHECK_ROWS[bucket]:
+                if not _B12X_TUNED_MIN_ROWS <= rows <= max_rows:
+                    continue
+                x = torch.randn(rows, k, dtype=torch.bfloat16, device=weight.device)
+                pinned = flashinfer_mxfp8_blockscaled_linear(
+                    x, weight, weight_scale, backend="b12x", pin_tactic=True
+                )
+                tuned = flashinfer_mxfp8_blockscaled_linear(
+                    x, weight, weight_scale, backend="b12x", pin_tactic=False
+                )
+                if not torch.equal(pinned, tuned):
+                    logger.warning(
+                        "mxfp8-b12x: tuned tactic differs from the pinned default for "
+                        "N=%d K=%d rows=%d (max abs %.3e); keeping the pinned default",
+                        n,
+                        k,
+                        rows,
+                        (pinned.float() - tuned.float()).abs().max().item(),
+                    )
+                    return
+                checked.append(rows)
+        torch.cuda.synchronize(weight.device)
+    except Exception as e:  # the pinned default tactic stays in use for this shape
+        logger.warning("mxfp8-b12x: tactic tuning failed for N=%d K=%d: %s", n, k, e)
+        return
+    _B12X_TUNED_SHAPES.add(key)
+    logger.info(
+        "mxfp8-b12x: tuned decode tactics for N=%d K=%d rows %d-%d (buckets %s); "
+        "bitwise equal to the pinned default at rows %s",
+        n,
+        k,
+        _B12X_TUNED_MIN_ROWS,
+        max_rows,
+        "/".join(str(b) for b, _ in buckets),
+        ",".join(str(r) for r in checked),
+    )
+
+
 def _b12x_or_cutlass_mxfp8_linear(input, weight, *args, **kwargs):
     # SM12x: b12x has small-M tiles and beats CUTLASS at every M, but needs
     # K % 128 == 0.
-    backend = "b12x" if weight.shape[1] % 128 == 0 else "cutlass"
+    if weight.shape[1] % 128 != 0:
+        return flashinfer_mxfp8_blockscaled_linear(
+            input, weight, *args, backend="cutlass", pin_tactic=True, **kwargs
+        )
+    rows = input.numel() // input.shape[-1]
+    key = (weight.device, *weight.shape)
+    tuned = (
+        key in _B12X_TUNED_SHAPES
+        and _B12X_TUNED_MIN_ROWS <= rows <= _b12x_tuned_max_rows()
+    )
+    if tuned:
+        log_key = (key, _b12x_m_bucket(rows))
+        if log_key not in _B12X_TUNED_SHAPES_LOGGED:
+            _B12X_TUNED_SHAPES_LOGGED.add(log_key)
+            logger.info(
+                "mxfp8-b12x: tuned tactic serves N=%d K=%d rows=%d bucket=%d",
+                *weight.shape,
+                rows,
+                log_key[1],
+            )
     return flashinfer_mxfp8_blockscaled_linear(
-        input, weight, *args, backend=backend, pin_tactic=True, **kwargs
+        input, weight, *args, backend="b12x", pin_tactic=not tuned, **kwargs
     )
 
 

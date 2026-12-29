@@ -34,6 +34,12 @@ from sglang.srt.layers.moe import (
     get_moe_ascend_ops_config,
     should_use_dp_reduce_scatterv,
 )
+from sglang.srt.layers.moe.sparse_dispatch import (
+    note_dense_dispatch,
+    note_sparse_dispatch,
+    route_and_dispatch,
+    sparse_dispatch_handle,
+)
 from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import get_bool_env_var, is_hip
 
@@ -130,7 +136,10 @@ class MoeRowTransport(ComputeTransport):
         use_cp=None,
         moe_gather=None,
         attn_scatter=None,
+        sparse_dispatch=False,
     ):
+        """``sparse_dispatch``: the caller hands ``source_topk`` to the MoE, so the gather may
+        route at the source and ship only the rows each rank owns an expert of."""
         _use_cp = is_cp_active(forward_batch) if use_cp is None else use_cp
         _use_tp_moe_gather = (
             moe_gather
@@ -179,6 +188,8 @@ class MoeRowTransport(ComputeTransport):
         # its output is added after returning the routed experts' local slice.
         _shared_local = None
         _se_stream = None
+        source_topk = None
+        source_operand = None
         do_shared_local = _use_tp_moe_gather and shared_expert_runs_locally(moe)
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
@@ -220,9 +231,28 @@ class MoeRowTransport(ComputeTransport):
             # values can overflow the MoE and contaminate the combine output.
             if _is_hip:
                 _mask_dp_pad_rows(local_hidden_states, forward_batch)
-            # self_attn has already reduced across attention TP, so these hidden
-            # states are replicated and must not be summed by a partial gather.
-            dp_gather_replicate(hidden_states, local_hidden_states, forward_batch)
+            dispatch, dense_reason = (
+                sparse_dispatch_handle(
+                    moe,
+                    local_hidden_states,
+                    hidden_states.shape[0],
+                    forward_batch,
+                    shared_runs_locally=do_shared_local,
+                )
+                if sparse_dispatch
+                else (None, None)
+            )
+            if dispatch is not None:
+                note_sparse_dispatch()
+                # input_ids are this rank's: the router reads each own row's token id.
+                source_topk, source_operand = route_and_dispatch(
+                    moe, dispatch, hidden_states, local_hidden_states, input_ids
+                )
+            else:
+                note_dense_dispatch(dense_reason)
+                # self_attn has already reduced across attention TP, so these hidden
+                # states are replicated and must not be summed by a partial gather.
+                dp_gather_replicate(hidden_states, local_hidden_states, forward_batch)
         _a2a_scatter_chunks = None
         if _use_tp_attn_a2a_scatter:
             s, r = get_parallel().attn_tp_size, get_parallel().attn_tp_rank
@@ -251,6 +281,10 @@ class MoeRowTransport(ComputeTransport):
         self.mlp_reduce_scatter = mlp_reduce_scatter
         self._shared_local = _shared_local
         self._se_stream = _se_stream
+        # Local top-k of the sparsely gathered rows; the MoE must use it instead of its router.
+        self.source_topk = source_topk
+        # The gathered rows as the experts' pre-quantized operand (then self.input is unwritten).
+        self.source_operand = source_operand
         self.do_shared_local = do_shared_local
         self._a2a_scatter_chunks = _a2a_scatter_chunks
         self.gathered_rows = gathered_rows
@@ -304,13 +338,20 @@ class MoeRowTransport(ComputeTransport):
                 hidden_states,
             )
             if should_use_dp_reduce_scatterv() or _use_reduce_scatterv:
+                # Rows of tokens with no local expert are exact zeros, and the
+                # dispatch gather in __init__ separates consecutive combines.
                 get_parallel().tp_group.reduce_scatterv(
                     global_hidden_states,
                     output=hidden_states,
                     sizes=get_dp_global_num_tokens(),
+                    rows_mostly_zero=True,
                 )
             elif _use_reduce_scatter:
-                dp_reduce_scatter_tensor(hidden_states, global_hidden_states)
+                # Routed partial: rows with no local expert are exact zeros, and the
+                # dispatch gather in __init__ separates consecutive combines.
+                dp_reduce_scatter_tensor(
+                    hidden_states, global_hidden_states, rows_mostly_zero=True
+                )
             else:
                 dp_scatter(hidden_states, global_hidden_states, forward_batch)
             if _shared_local is not None:
@@ -377,6 +418,7 @@ class MoeRowTransport(ComputeTransport):
 
     def release(self):
         self.input = self._shared_local = self._a2a_scatter_chunks = None
+        self.source_topk = self.source_operand = None
 
 
 def _tbo_gather_moe_input(moe, local, batch, sub, do_shared_local):

@@ -3027,10 +3027,13 @@ def auto_splits(
     return max(1, triton.cdiv(n_tiles, cpb))
 
 
-# Partial-output scratch, grown in place and keyed only by (device, dtype) so a
-# server's decode loop allocates once. Reusing it also keeps the path
-# CUDA-graph-capturable: nothing is allocated inside the captured region.
+# Partial-output scratch, keyed only by (device, dtype) so a server's decode loop
+# allocates once. Reusing it also keeps the path CUDA-graph-capturable: nothing is
+# allocated inside the captured region.
 _SPLIT_WS = {}
+# Buffers a larger one replaced. They stay alive because a CUDA graph captured
+# against them still writes their addresses on every replay.
+_RETIRED_SPLIT_WS = []
 
 
 def _split_ws(device, num_tokens, num_heads, splits, d_v, dtype):
@@ -3039,6 +3042,19 @@ def _split_ws(device, num_tokens, num_heads, splits, d_v, dtype):
     key = (device, dtype)
     ws = _SPLIT_WS.get(key)
     if ws is None or ws[0].numel() < n_o or ws[1].numel() < n_s:
+        if ws is not None:
+            _RETIRED_SPLIT_WS.append(ws)
+        logger.info(
+            "Split-K partial scratch on %s: %d -> %d elements (T=%d, splits=%d, "
+            "capturing=%s, retired=%d).",
+            device,
+            0 if ws is None else ws[0].numel(),
+            n_o,
+            num_tokens,
+            splits,
+            torch.cuda.is_current_stream_capturing(),
+            len(_RETIRED_SPLIT_WS),
+        )
         ws = (
             torch.empty(n_o, dtype=dtype, device=device),
             torch.empty(n_s, dtype=torch.float32, device=device),
@@ -4153,6 +4169,8 @@ _NATIVE_TILE = (64, 4, 2)  # (BLOCK_N, warps, stages); None -> `_config`
 _NATIVE_BLOCK_H = 8  # floor for the head mma tile; raised to cover wider h
 _MIN_CHUNKS_NATIVE = 1  # tiles per split below which a split does not pay
 _MAX_WAVES_NATIVE = 1  # waves of `_BLOCKS_PER_SM` blocks before splitting loses
+# (T, h, splits) the `fallback_max_waves` rule has chosen, logged once each.
+_FALLBACK_SPLITS_LOGGED = set()
 
 # What the last launch of each native arm actually ran, after `_smem_fallbacks`
 # has had its say. Host-side only, so it costs nothing on the device and nothing
@@ -4314,6 +4332,7 @@ def sparse_mla_prefill_paged_fp8_native(
     pv_rowmax=True,
     splits=1,
     partial_dtype=torch.bfloat16,
+    fallback_max_waves=None,
     _abl_load=False,
     _abl_dot=False,
 ):
@@ -4454,16 +4473,39 @@ def sparse_mla_prefill_paged_fp8_native(
         idx64 = bool(int64_indexing)
 
     if splits == "auto":
+        topk_total = indices.shape[-1] + (x_topk if has_extra else 0)
         splits = auto_splits(
             q.device,
             T,
             h,
-            indices.shape[-1] + (x_topk if has_extra else 0),
+            topk_total,
             bn,
             block_h,
             min_chunks=_MIN_CHUNKS_NATIVE,
             max_waves=_MAX_WAVES_NATIVE,
         )
+        # Past one wave the default runs unsplit; an under-filled unsplit grid measured
+        # 1.25x slower than three waves of splits at T=42-60, h=64 on RTX 6000D.
+        if splits == 1 and fallback_max_waves is not None:
+            splits = auto_splits(
+                q.device,
+                T,
+                h,
+                topk_total,
+                bn,
+                block_h,
+                min_chunks=_MIN_CHUNKS_NATIVE,
+                max_waves=fallback_max_waves,
+            )
+            if (T, h, splits) not in _FALLBACK_SPLITS_LOGGED:
+                _FALLBACK_SPLITS_LOGGED.add((T, h, splits))
+                logger.info(
+                    "nsa-native: fallback split T=%d h=%d splits=%d max_waves=%d",
+                    T,
+                    h,
+                    splits,
+                    fallback_max_waves,
+                )
     splits = int(splits)
     if splits > 1:
         # Decode split-K over the concatenation of the two pools. See

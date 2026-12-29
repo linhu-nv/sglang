@@ -55,6 +55,7 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.fp8_utils import (
+    _b12x_or_cutlass_mxfp8_linear,
     _deepgemm_block_fp8_supported,
     _use_aiter_bpreshuffle_gfx95,
     aiter_mxfp8_gfx1250_block_fp8_linear,
@@ -79,6 +80,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     requant_block_scale_ue8m0_for_deepgemm,
     resolve_block_fp8_mxfp8_backend,
     resolve_mxfp8_dense_gemm_backend,
+    tune_b12x_mxfp8_decode,
     unshuffle_aiter_fp8_weight,
     use_aiter_bpreshuffle_gemm,
 )
@@ -1049,6 +1051,8 @@ class Fp8LinearMethod(LinearMethodBase):
         # the swizzled copy is stored separately.
         self._process_mxfp8_linear_weight_scale(layer, scale_u8=scale_u8)
         layer.block_fp8_mxfp8_ready = True
+        if self.w8a8_mxfp8_linear is _b12x_or_cutlass_mxfp8_linear:
+            tune_b12x_mxfp8_decode(layer.weight, layer.weight_scale_inv_swizzled)
 
     def prepare_deepgemm_mxfp8_input(self, layer: Module) -> bool:
         """Pack the weight scale a FlashInfer layer needs for a DeepGEMM-packed input pair."""
