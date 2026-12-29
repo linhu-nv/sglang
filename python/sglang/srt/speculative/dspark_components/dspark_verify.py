@@ -15,6 +15,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
     AcceptSampling,
+    BlockVerifyStatsSink,
     FinalizeAcceptLens,
     SelectMixedAccept,
     SoftmaxTemp,
@@ -50,6 +51,10 @@ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
     apply_dflash_verify_logits_adjustments,
     build_speculative_verify_target_probs,
+)
+from sglang.srt.speculative.dspark_components.dspark_accept_stats import (
+    AcceptPath,
+    DsparkAcceptStats,
 )
 from sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv import (
     DeferredDraftKVStore,
@@ -168,6 +173,7 @@ class TargetVerifyExecutor:
         simulated_correct_len: Optional[torch.Tensor] = None,
         block_verification: bool = False,
         rejection_noise: Optional[RejectionNoise] = None,
+        accept_stats: Optional[DsparkAcceptStats] = None,
     ) -> None:
         self.target_worker = target_worker
         # candidate_max_seq_len_upper_bound only feeds the V4.1 candidate graphs.
@@ -183,6 +189,7 @@ class TargetVerifyExecutor:
         self._block_verification = block_verification
         # Block-wise rejection draws (blockwise_rejection.py); None keeps the classic kernel.
         self._rejection_noise = rejection_noise
+        self._accept_stats = accept_stats
         self._simulated_correct_len = simulated_correct_len
         # SGLANG_SIMULATE_ACC_LEN: every TP rank draws the same correct length and
         # bonus seed from the server seed, whatever else reads the process RNG.
@@ -229,6 +236,7 @@ class TargetVerifyExecutor:
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
+            accept_stats=self._accept_stats,
         )
         greedy_bonus = simulate_bonus_sampling_info is None and (
             sampling_info is None or sampling_info.is_all_greedy
@@ -1358,6 +1366,43 @@ def _blockwise_rejection_applies(
     )
 
 
+def _accept_path(
+    *,
+    all_greedy: bool,
+    draft_block: DraftBlockResult,
+    sampling_info,
+    rejection_noise: Optional[RejectionNoise],
+    block_verification: bool,
+) -> AcceptPath:
+    if all_greedy:
+        return AcceptPath.GREEDY
+    if _accepts_on_shards(draft_block, sampling_info, block_verification):
+        return AcceptPath.SHARDED
+    return unsharded_sampled_accept_path(
+        sampling_info=sampling_info,
+        rejection_noise=rejection_noise,
+        block_verification=block_verification,
+    )
+
+
+def unsharded_sampled_accept_path(
+    *,
+    sampling_info,
+    rejection_noise: Optional[RejectionNoise],
+    block_verification: bool,
+) -> AcceptPath:
+    """accept_draft_tokens' path for a sampled batch whose draft logits are whole-vocab."""
+    if _blockwise_rejection_applies(
+        sampling_info=sampling_info,
+        rejection_noise=rejection_noise,
+        block_verification=block_verification,
+    ):
+        return AcceptPath.BLOCKWISE_REJECTION
+    if block_verification:
+        return AcceptPath.BLOCK_VERIFICATION
+    return AcceptPath.TOKEN_SAMPLING
+
+
 def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Tensor:
     if draft_block.greedy_draft:
         # An argmax draft is one-hot: rejection accepts at the target probability.
@@ -1390,18 +1435,39 @@ def accept_draft_tokens(
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
+    accept_stats: Optional[DsparkAcceptStats] = None,
+    stats_sink: Optional[BlockVerifyStatsSink] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``accept_stats`` counts this call's path and supplies the block-verification
+    sink; a CUDA-graph region passes only ``stats_sink`` and counts steps itself."""
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
     all_greedy = sampling_info is None or sampling_info.is_all_greedy
-    if all_greedy:
+    path = _accept_path(
+        all_greedy=all_greedy,
+        draft_block=draft_block,
+        sampling_info=sampling_info,
+        rejection_noise=rejection_noise,
+        block_verification=block_verification,
+    )
+    if accept_stats is not None:
+        accept_stats.record(
+            path=path,
+            bs=candidates.shape[0],
+            mixed=not all_greedy and sampling_info.is_any_greedy,
+        )
+        if path is AcceptPath.BLOCK_VERIFICATION:
+            stats_sink = accept_stats.block_verify_sink(
+                greedy_mask if sampling_info.is_any_greedy else None
+            )
+    if path is AcceptPath.GREEDY:
         return AcceptGreedy.execute(
             candidates=candidates,
             target_logits=target_logits,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
         )
-    if _accepts_on_shards(draft_block, sampling_info, block_verification):
+    if path is AcceptPath.SHARDED:
         # Block-wise rejection scans the whole draft vocab. This kernel is the
         # same chain rule and reads the draft logits on the local shard.
         shard = draft_block.vocab_shard
@@ -1417,11 +1483,7 @@ def accept_draft_tokens(
             offset=draft_block.noise.offset,
             verify_lens=cutoff_verify_lens,
         )
-    elif _blockwise_rejection_applies(
-        sampling_info=sampling_info,
-        rejection_noise=rejection_noise,
-        block_verification=block_verification,
-    ):
+    elif path is AcceptPath.BLOCKWISE_REJECTION:
         _note_blockwise_rejection()
         sampled = BlockwiseRejection.execute(
             candidates=candidates,
@@ -1447,6 +1509,7 @@ def accept_draft_tokens(
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            stats_sink=(stats_sink if path is AcceptPath.BLOCK_VERIFICATION else None),
         )
     if not sampling_info.is_any_greedy:
         return sampled

@@ -123,6 +123,7 @@ from sglang.srt.model_executor.runner_utils.capture_mode import (
 from sglang.srt.model_executor.runner_utils.deepep_adapter import (
     DeepEPCudaGraphRunnerAdapter,
 )
+from sglang.srt.model_executor.runner_utils.dp_real_rows import DpRealRows
 from sglang.srt.model_executor.runner_utils.forked_metadata_prep import (
     fork_in_graph_metadata_prep,
     join_in_graph_metadata_prep,
@@ -607,6 +608,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             attn_tp_sharded_fn=self.model_runner.attn_tp_sequence_sharded,
             num_dp_ranks=self.num_dp_ranks,
             source=self.buffers,
+        )
+        # Ragged verify packs rows by tier, not per-rank MAX_LEN slots.
+        self._dp_real_rows: Optional[DpRealRows] = DpRealRows.create(
+            gathers_mlp=self.require_mlp_tp_gather and not self.ragged_verify_mode,
+            num_dp_ranks=self.num_dp_ranks,
+            device=self.device,
+            label="draft" if model_runner.is_draft_worker else "target",
         )
         if self.dllm_input_preparation is not None:
             width = self.buffers.input_embeds.shape[-1]
@@ -1220,6 +1228,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
             buffers.global_num_tokens_gpu.copy_(num_tokens_tensor)
             buffers.global_num_tokens_for_logprob_gpu.copy_(num_tokens_tensor)
+            if self._dp_real_rows is not None:
+                self._dp_real_rows.keep_all()
         else:
             global_dp_buffer_len = None
 
@@ -1518,6 +1528,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         num_tokens,
                         forward_batch.dp_padding_mode.is_max_len(),
                         forward_batch.global_num_tokens_cpu,
+                        dp_real_rows_gpu=(
+                            self._dp_real_rows.buffer
+                            if self._dp_real_rows is not None
+                            else None
+                        ),
                     )
                     set_is_extend_in_batch(False)
 
@@ -1610,6 +1625,24 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if buf is not None and _dp_tp_moe_masks_pad_rows():
             buf.fill_(raw_num_token)
 
+    def _stage_dp_real_rows(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        local_rows: int,
+        slot_rows: int,
+        record: bool,
+    ) -> None:
+        # Idle ranks too: their zero count drops their whole slot on every EP rank.
+        if self._dp_real_rows is not None:
+            self._dp_real_rows.write(
+                global_num_tokens=forward_batch.global_num_tokens_cpu,
+                global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
+                local_rows=local_rows,
+                slot_rows=slot_rows,
+                record=record,
+            )
+
     def _validate_capture_hidden_mode(self, forward_batch: ForwardBatch) -> None:
         if self.capture_hidden_mode < forward_batch.capture_hidden_mode:
             raise RuntimeError(
@@ -1661,6 +1694,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
                 self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
             self._set_dp_real_num_tokens(self.raw_num_token)
+            self._stage_dp_real_rows(
+                forward_batch,
+                local_rows=self.raw_num_token,
+                slot_rows=self.bs * self.captured_req_width,
+                record=False,
+            )
             self._copy_replay_inputs(forward_batch)
             if (
                 pp_proxy_tensors is not None
@@ -1770,6 +1809,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # Padded tokens aren't read, so skip zeroing. Ragged input_ids arrive
         # from the planner already padded to the tier, invalid slots zeroed.
         self._set_dp_real_num_tokens(raw_num_token)
+        self._stage_dp_real_rows(
+            forward_batch,
+            local_rows=raw_num_token,
+            slot_rows=padded_num_tokens,
+            record=True,
+        )
         if self.enable_two_batch_overlap:
             self.tbo_plugin.replay_prepare(
                 forward_mode=self.capture_forward_mode,

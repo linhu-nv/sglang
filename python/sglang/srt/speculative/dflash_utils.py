@@ -41,6 +41,9 @@ _DFLASH_ATTENTION_MODES = frozenset({"gqa", "mha", "mla"})
 logger = logging.getLogger(__name__)
 
 _DFLASH_CHAIN_VERIFY_BUFFERS: dict[tuple[Optional[int], int], dict[str, Any]] = {}
+# Buffers a growth replaced. CUDA graphs captured on them (the DSpark sampling-accept
+# region) keep raw pointers, so they must never return to the allocator.
+_DFLASH_CHAIN_VERIFY_RETIRED_BUFFERS: list[dict[str, Any]] = []
 _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS = frozenset(
     {
         "FlashInferAttnBackend",
@@ -335,6 +338,8 @@ def _get_or_create_chain_verify_buffers(
             (new_cap, draft_token_num), dtype=torch.int32, device=device
         )
         accept_token_num = torch.zeros((new_cap,), dtype=torch.int32, device=device)
+        if cached is not None:
+            _DFLASH_CHAIN_VERIFY_RETIRED_BUFFERS.append(cached)
         cached = {
             "cap_bs": int(new_cap),
             "retrieve_index": retrieve_index,

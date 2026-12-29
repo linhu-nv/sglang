@@ -200,6 +200,9 @@ from sglang.srt.models.deepseek_common.attention_forward_methods import (
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
+from sglang.srt.models.deepseek_common.shared_expert_partition import (
+    shared_expert_parallel_group,
+)
 from sglang.srt.models.deepseek_common.utils import (
     _get_llama_4_scaling,
     _is_block_scale_fp8,
@@ -902,7 +905,9 @@ class DeepseekV2MoE(nn.Module):
                 reduce_results=False,
                 swiglu_limit=getattr(config, "swiglu_limit", None),
                 prefix=add_prefix("shared_experts", prefix),
-                parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
+                parallel_group=shared_expert_parallel_group(
+                    intermediate_size, replicated=_shared_expert_use_tp1
+                ),
             )
             # Flags must be set before weight load so
             # process_weights_after_loading sees them and builds the

@@ -63,6 +63,8 @@ kernels anyway.
 
 import functools
 import logging
+import math
+import time
 from typing import Any, Optional
 
 import torch
@@ -79,6 +81,19 @@ _SUPPORTED_WORLD_SIZES = (2, 4, 8)
 # Fallback decode width when the server args are absent (unit tests, embedded
 # use). Covers the batch sizes we serve; anything larger stays on NCCL.
 _FALLBACK_DECODE_WIDTH = 64
+
+# SGLANG_OPT_PCIE_IPC_TUNE_AT_START gives every row count up to this its own
+# bucket: buckets map downwards, and verify/draft widths (bs * 6, bs * 5) are
+# not powers of two.
+_DENSE_TUNE_ROWS = 64
+# Coarser above the dense range; _tune_batches appends the workspace's own bound.
+_COARSE_TUNE_ROWS = (72, 96, 128, 192, 256, 384, 512)
+
+# Startup check under SGLANG_OPT_PCIE_IPC_TUNE_AT_START: the verify widths of
+# bs 1-8, plus two wider shapes. Call and replay counts are arbitrary.
+_CHECK_ROWS = (6, 12, 18, 24, 36, 48, 96, 384)
+_CHECK_CALLS = 50
+_CHECK_REPLAYS = 3
 
 
 #: attention_tp / moe_tp carry no pynccl or custom
@@ -178,18 +193,50 @@ def _tune_cache_path(world_size: int) -> Optional[str]:
         return None
 
 
-def _tune_batches(max_rows: int) -> tuple[int, ...]:
+def _tune_batches(max_rows: int, *, dense: bool = False) -> tuple[int, ...]:
     """Row counts to profile, bounded by what the workspace can actually take.
 
     The autotuner measures one tactic per shape, so profiling rows the workspace
     would reject is wasted startup time. Powers of two cover the captured decode
     batches; ``max_rows`` is appended because it is the widest reduction served
-    and is not always a power of two.
+    and is not always a power of two. ``dense`` measures every row count up to
+    ``_DENSE_TUNE_ROWS`` instead of the power of two below it.
     """
-    rows = [r for r in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512) if r <= max_rows]
+    ladder = (
+        (*range(1, _DENSE_TUNE_ROWS + 1), *_COARSE_TUNE_ROWS)
+        if dense
+        else (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
+    )
+    rows = [r for r in ladder if r <= max_rows]
     if max_rows >= 1 and max_rows not in rows:
         rows.append(max_rows)
     return tuple(rows)
+
+
+def _tactic_label(config: Any) -> str:
+    if config is None:
+        return "unsupported"
+    return f"{config.variant.name}/{config.blocks}x{config.threads}"
+
+
+def _describe_tactics(tuned: dict, *, world_size: int, max_blocks: int) -> str:
+    """Run-length summary of a ``tune()`` result, marking buckets left on the seed."""
+    from flashinfer.comm.pcie_ipc_policy import get_pcie_ipc_launch_config
+
+    runs: list[list] = []
+    for (hidden, rows), config in sorted(tuned.items(), key=lambda kv: kv[0][1]):
+        seed = get_pcie_ipc_launch_config(
+            world_size, rows * hidden, torch.bfloat16.itemsize, max_blocks
+        )
+        label = _tactic_label(config) + (" (seed)" if config == seed else "")
+        if runs and runs[-1][2] == label:
+            runs[-1][1] = rows
+        else:
+            runs.append([rows, rows, label])
+    return "; ".join(
+        f"bucket {lo}: {label}" if lo == hi else f"buckets {lo}-{hi}: {label}"
+        for lo, hi, label in runs
+    )
 
 
 class PcieIpcCommunicator:
@@ -207,6 +254,7 @@ class PcieIpcCommunicator:
         self._bound_stream: Optional[torch.cuda.Stream] = None
         self._cpu_group = cpu_group
         self._max_rows: Optional[int] = None
+        self._tune_at_start = envs.SGLANG_OPT_PCIE_IPC_TUNE_AT_START.get()
 
         world_size = dist.get_world_size(group=group)
         if world_size not in _SUPPORTED_WORLD_SIZES:
@@ -280,7 +328,9 @@ class PcieIpcCommunicator:
                 group=self._group,
                 max_numel=max_numel,
                 dtype=torch.bfloat16,
-                tune_batches=_tune_batches(max_numel // hidden),
+                tune_batches=_tune_batches(
+                    max_numel // hidden, dense=self._tune_at_start
+                ),
                 tune_cache=_tune_cache_path(self._world_size),
             )
         except Exception as e:
@@ -325,8 +375,10 @@ class PcieIpcCommunicator:
         Without this the kernels run FlashInfer's seed policy, and ``supports``
         answers from that policy rather than from measurements on this host.
         Results persist to FlashInfer's cache, so only the first server pays.
+        SGLANG_OPT_PCIE_IPC_TUNE_AT_START tunes even under
+        --disable-flashinfer-autotune, and checks the result before serving it.
         """
-        if _autotune_disabled():
+        if _autotune_disabled() and not self._tune_at_start:
             logger.info(
                 "FlashInfer PCIe-IPC all-reduce: --disable-flashinfer-autotune is "
                 "set; keeping FlashInfer's seed policy."
@@ -356,6 +408,12 @@ class PcieIpcCommunicator:
                 "a graph capture; skipping autotune and keeping the seed policy."
             )
             return
+        seed_us = (
+            self._check_and_time(hidden=hidden, label="seed")
+            if self._tune_at_start
+            else None
+        )
+        started = time.perf_counter()
         try:
             tuned = self._workspace.tune(
                 [hidden], dtype=torch.bfloat16, tune_group=self._cpu_group
@@ -366,6 +424,11 @@ class PcieIpcCommunicator:
                 e,
             )
             return
+        finally:
+            # tune() rebinds the workspace's stream, so the next reduction must too.
+            self._bound_stream = None
+        elapsed_s = time.perf_counter() - started
+        rows = _tune_batches(self.max_numel // hidden, dense=self._tune_at_start)
         # Report what tune() covered, not that it returned: it declines shapes
         # silently, and a log line that only proves no exception was raised is
         # how an autotune that measured nothing reads as a success.
@@ -374,15 +437,132 @@ class PcieIpcCommunicator:
                 "FlashInfer PCIe-IPC autotune covered no shapes for hidden=%d "
                 "(requested rows %s); the kernels keep the seed policy.",
                 hidden,
-                _tune_batches(self.max_numel // hidden),
+                rows,
             )
             return
         logger.info(
             "FlashInfer PCIe-IPC all-reduce autotuned %d shape(s) (hidden=%d, rows=%s)",
             len(tuned),
             hidden,
-            _tune_batches(self.max_numel // hidden),
+            rows,
         )
+        if seed_us is not None:
+            self._report_tuning(
+                hidden=hidden, tuned=tuned, seed_us=seed_us, elapsed_s=elapsed_s
+            )
+
+    def _report_tuning(
+        self, *, hidden: int, tuned: dict, seed_us: dict[int, float], elapsed_s: float
+    ) -> None:
+        """Log the tuned table and the seed-vs-tuned latencies on rank 0. Collective."""
+        tuned_us = self._check_and_time(hidden=hidden, label="tuned")
+        if dist.get_rank(group=self._cpu_group) != 0:
+            return
+        logger.info(
+            "[pcie-ipc-tune] tune() took %.1f s for %d bucket(s) at hidden=%d",
+            elapsed_s,
+            len(tuned),
+            hidden,
+        )
+        logger.info(
+            "[pcie-ipc-tune] tactics: %s",
+            _describe_tactics(
+                tuned,
+                world_size=self._world_size,
+                max_blocks=self._workspace.max_blocks,
+            ),
+        )
+        from flashinfer.comm.pcie_ipc_policy import get_pcie_ipc_launch_config
+
+        for rows, before in seed_us.items():
+            after = tuned_us.get(rows)
+            if not after:
+                continue
+            seed = get_pcie_ipc_launch_config(
+                self._world_size,
+                rows * hidden,
+                torch.bfloat16.itemsize,
+                self._workspace.max_blocks,
+            )
+            logger.info(
+                "[pcie-ipc-tune] rows=%d: seed %s %.1f us -> tuned %s %.1f us (%.2fx)",
+                rows,
+                _tactic_label(seed),
+                before,
+                _tactic_label(tuned.get((hidden, rows))),
+                after,
+                before / after,
+            )
+
+    def _check_and_time(self, *, hidden: int, label: str) -> dict[int, float]:
+        """Per-call us on the slowest rank of reductions at ``_CHECK_ROWS``. Collective.
+
+        Every sum is also compared with NCCL's; a mismatch on any rank raises on
+        every rank, because the decode graphs would capture that tactic next.
+        """
+        rows_list = [r for r in _CHECK_ROWS if r * hidden <= self.max_numel]
+        if not rows_list:
+            return {}
+        generator = torch.Generator(device=self._device)
+        # Rank-distinct operands, so a kernel that reads its own rank's data fails.
+        generator.manual_seed(dist.get_rank(group=self._cpu_group))
+        stats = torch.zeros((len(rows_list), 2), dtype=torch.float64)
+        for i, rows in enumerate(rows_list):
+            # Integers below 16 keep the 8-rank sum exact in bf16, in any order.
+            inp = torch.randint(
+                0,
+                16,
+                (rows, hidden),
+                generator=generator,
+                dtype=torch.int32,
+                device=self._device,
+            ).to(torch.bfloat16)
+            # supports() is a pure function of the shape, so every rank skips alike.
+            if not self._workspace.supports(inp):
+                continue
+            ref = inp.clone()
+            dist.all_reduce(ref, group=self._group)
+            out = torch.empty_like(inp)
+            stats[i, 0] = self._replay_us(inp=inp, out=out)
+            stats[i, 1] = float(not torch.equal(out, ref))
+        dist.all_reduce(stats, op=dist.ReduceOp.MAX, group=self._cpu_group)
+        wrong = [r for r, bad in zip(rows_list, stats[:, 1].tolist()) if bad]
+        if wrong:
+            raise RuntimeError(
+                f"[pcie-ipc-tune] the {label} PCIe-IPC all-reduce disagrees with "
+                f"NCCL at rows {wrong} (hidden={hidden}); refusing to serve with it."
+            )
+        return {r: us for r, us in zip(rows_list, stats[:, 0].tolist()) if us > 0}
+
+    def _replay_us(self, *, inp: torch.Tensor, out: torch.Tensor) -> float:
+        """Per-call us of ``_CHECK_CALLS`` back-to-back reductions replayed as a graph.
+
+        Eager launches would time host overhead, which exceeds the kernel here;
+        FlashInfer's tuner captures for the same reason.
+        """
+        workspace = self._workspace
+        workspace.rebind_stream()
+        # Resolves the launch config, which needs a collective a capture cannot run.
+        workspace.all_reduce(inp, out=out)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+            for _ in range(_CHECK_CALLS):
+                workspace.all_reduce(inp, out=out)
+        # An element the kernel leaves unwritten then fails the NCCL comparison.
+        out.fill_(float("nan"))
+        graph.replay()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        best_ms = math.inf
+        for _ in range(_CHECK_REPLAYS):
+            torch.cuda.synchronize(self._device)
+            dist.barrier(group=self._cpu_group)
+            start.record()
+            graph.replay()
+            end.record()
+            end.synchronize()
+            best_ms = min(best_ms, start.elapsed_time(end))
+        return best_ms * 1e3 / _CHECK_CALLS
 
     def should_pcie_ipc_ar(self, inp: torch.Tensor) -> bool:
         """Whether this reduction should go to the kernels rather than NCCL.

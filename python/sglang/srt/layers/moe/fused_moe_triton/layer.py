@@ -517,6 +517,7 @@ class FusedMoE(torch.nn.Module):
             top_k=top_k,
             num_fused_shared_experts=num_fused_shared_experts,
             params_dtype=params_dtype,
+            uses_expert_location=self.uses_expert_location,
             activation=activation,
             apply_router_weight_on_input=apply_router_weight_on_input,
             inplace=inplace,

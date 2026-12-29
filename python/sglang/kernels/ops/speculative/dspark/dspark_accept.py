@@ -8,11 +8,17 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.kda_kernels.dspark_accept_stats_triton import (  # noqa: F401
+    ACCEPT_STATS_SCALE,
+    num_block_verify_accept_stats,
+)
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.dflash import (
     compute_dflash_correct_drafts_and_bonus,
 )
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
+from sglang.kernels.selector import get_kernel
+from sglang.kernels.spec import KernelBackend
 from sglang.srt.environ import envs
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
@@ -45,6 +51,36 @@ else:
     )
 
 
+class BlockVerifyStatsSink(msgspec.Struct, frozen=True):
+    """Where a block-verification accept adds its paired accept sums (int64 ``acc``)."""
+
+    acc: torch.Tensor
+    # Rows left out of the sums (greedy rows of a mixed batch); None keeps every row.
+    skip_rows: Optional[torch.Tensor] = None
+
+
+def accumulate_block_verify_accept_stats(
+    *,
+    candidates: torch.Tensor,
+    target_probs: torch.Tensor,
+    draft_probs: torch.Tensor,
+    correct_len: torch.Tensor,
+    skip_rows: Optional[torch.Tensor],
+    acc: torch.Tensor,
+) -> None:
+    """Adds the realized block-verification lengths and the token-wise verifier's
+    expected lengths on the same draft blocks to ``acc`` (layout in
+    ``kda_kernels/dspark_accept_stats_triton.py``)."""
+    get_kernel("speculative.dspark_block_verify_accept_stats", KernelBackend.KDA)(
+        candidates=candidates,
+        target_probs=target_probs,
+        draft_probs=draft_probs,
+        correct_len=correct_len,
+        skip_rows=skip_rows,
+        acc=acc,
+    )
+
+
 class AcceptSampling:
     @classmethod
     def execute(
@@ -67,6 +103,7 @@ class AcceptSampling:
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         block_verification: bool = False,
+        stats_sink: Optional[BlockVerifyStatsSink] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_sampling(
             candidates=candidates,
@@ -78,6 +115,7 @@ class AcceptSampling:
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            stats_sink=stats_sink,
         )
 
     @classmethod
@@ -93,6 +131,7 @@ class AcceptSampling:
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         block_verification: bool = False,
+        stats_sink: Optional[BlockVerifyStatsSink] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_sampling_triton(
             candidates=candidates,
@@ -104,6 +143,7 @@ class AcceptSampling:
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            stats_sink=stats_sink,
         )
 
 
@@ -118,6 +158,7 @@ def _accept_sampling_core(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
     block_verification: bool,
+    stats_sink: Optional[BlockVerifyStatsSink] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -228,6 +269,15 @@ def _accept_sampling_core(
         )
     else:
         cap_trim_lens = torch.zeros_like(correct_len)
+    if stats_sink is not None and block_verification and target_probs.is_cuda:
+        accumulate_block_verify_accept_stats(
+            candidates=candidates,
+            target_probs=target_probs,
+            draft_probs=draft_probs,
+            correct_len=correct_len,
+            skip_rows=stats_sink.skip_rows,
+            acc=stats_sink.acc,
+        )
     return correct_len, cap_trim_lens, accept_index, predicts
 
 
@@ -242,6 +292,7 @@ def accept_sampling(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
+    stats_sink: Optional[BlockVerifyStatsSink] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -255,6 +306,7 @@ def accept_sampling(
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
         block_verification=block_verification,
+        stats_sink=stats_sink,
     )
     row_ids = torch.arange(bs, dtype=torch.long, device=device)
     accept_pos = accept_index[row_ids, correct_len.to(torch.long)].to(torch.long)
@@ -312,6 +364,7 @@ def accept_sampling_triton(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
+    stats_sink: Optional[BlockVerifyStatsSink] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
         candidates=candidates,
@@ -323,6 +376,7 @@ def accept_sampling_triton(
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
         block_verification=block_verification,
+        stats_sink=stats_sink,
     )
     bonus = gather_two_level_bonus_triton(
         accept_index=accept_index, predicts=predicts, correct_len=correct_len

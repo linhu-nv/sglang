@@ -1,18 +1,19 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.moe import map_balanced_topk_ids, map_local_topk_ids
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
+    get_dp_pad_row_bounds,
     get_local_dp_buffer,
     is_allocation_symmetric,
-    is_dp_max_padding,
-    mask_dp_pad_moe_topk_ids,
 )
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.base import (
@@ -29,14 +30,40 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.runtime_context import get_lora, get_parallel
 from sglang.srt.utils.common import get_bool_env_var
-from sglang.srt.utils.device import get_device, is_hip
+from sglang.srt.utils.device import get_device, is_cuda, is_hip
+from sglang.srt.utils.log_utils import log_info_on_rank0
 
+_is_cuda = is_cuda()
 _is_hip = is_hip()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 
 from sglang.srt.environ import envs as _envs
 
 _MASK_DP_PAD_MOE = _envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
+_EP_BALANCED_REPLICAS = _envs.SGLANG_OPT_EP_BALANCED_REPLICAS.get()
+_balanced_replicas_logged = False
+# MoE layers that built balanced-replica tables / kept the contiguous map; log only.
+_num_balanced_placed_layers = 0
+_num_balanced_unplaced_layers = 0
+logger = logging.getLogger(__name__)
+
+
+def _note_balanced_replica_layer(
+    *, placed: bool, layer_id: Optional[int], num_experts: int
+) -> None:
+    global _num_balanced_placed_layers, _num_balanced_unplaced_layers
+    if placed:
+        _num_balanced_placed_layers += 1
+        return
+    _num_balanced_unplaced_layers += 1
+    # Draft maps build after the target's first forward: the placed count is final.
+    log_info_on_rank0(
+        logger,
+        f"[ep-balanced] placed layers={_num_balanced_placed_layers}, unplaced (draft) "
+        f"layers={_num_balanced_unplaced_layers}: layer {layer_id} keeps the "
+        f"contiguous map over {num_experts} experts",
+    )
+
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKOutput
@@ -147,8 +174,13 @@ class StandardDispatcher(BaseDispatcher):
             self.num_local_experts - self.num_local_shared_experts
         )
         self.moe_ep_rank = get_parallel().moe_ep_rank
+        self.layer_id = moe_runner_config.layer_id
+        self.uses_expert_location = moe_runner_config.uses_expert_location
         self.local_expert_mapping = None
         self.expert_mask_gpu = None
+        # (replica table, scratch, slots per rank) when this layer holds balanced
+        # replicas; built with the mapping, outside graph capture.
+        self.balanced_replicas: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None
 
     @property
     def prebuild_pending(self) -> bool:
@@ -164,6 +196,72 @@ class StandardDispatcher(BaseDispatcher):
     def prebuild(self) -> None:
         if self.prebuild_pending:
             self.local_expert_mapping = self._build_local_expert_mapping()
+            self.balanced_replicas = self._build_balanced_replicas()
+
+    def _build_balanced_replicas(
+        self,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, int]]:
+        if not _EP_BALANCED_REPLICAS:
+            return None
+        if not self.uses_expert_location:
+            # Draft stages reuse target layer ids but load their own experts
+            # contiguously, without the placement (FusedMoE._weight_loader_expert_ids).
+            _note_balanced_replica_layer(
+                placed=False, layer_id=self.layer_id, num_experts=self.num_experts
+            )
+            return None
+        from sglang.kernels.kda_kernels.moe_balanced_topk_ids_triton import (
+            build_balanced_replica_table,
+        )
+        from sglang.srt.eplb.expert_location import (
+            get_global_expert_location_metadata,
+        )
+
+        metadata = get_global_expert_location_metadata()
+        if metadata is None or self.num_experts == metadata.num_logical_experts:
+            return None
+        # The placement is not the trivial one, so the plain map would be wrong here.
+        if (
+            self.layer_id is None
+            or not 0 <= self.layer_id < metadata.num_layers
+            or self.num_experts != metadata.num_physical_experts
+            or not _is_cuda
+            or self.num_local_shared_experts > 0
+        ):
+            raise ValueError(
+                "SGLANG_OPT_EP_BALANCED_REPLICAS needs CUDA, unfused shared experts "
+                f"and a placed layer; layer {self.layer_id} has {self.num_experts} "
+                f"experts vs {metadata.num_physical_experts} physical slots"
+            )
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "Balanced replica tables must be built before CUDA graph capture"
+            )
+        slots_per_rank = metadata.num_local_physical_experts
+        table = build_balanced_replica_table(
+            metadata.logical_to_all_physical_map_cpu[self.layer_id],
+            slots_per_rank=slots_per_rank,
+            device=get_device(),
+        )
+        scratch = torch.zeros(
+            2 * table.shape[1], dtype=torch.int32, device=table.device
+        )
+        global _balanced_replicas_logged
+        if not _balanced_replicas_logged:
+            _balanced_replicas_logged = True
+            num_replicated = int((table[2] >= 0).sum())
+            log_info_on_rank0(
+                logger,
+                f"[ep-balanced] layer {self.layer_id}: "
+                f"{metadata.num_physical_experts - metadata.num_logical_experts} "
+                f"redundant experts, {slots_per_rank} slots per EP rank, "
+                f"{num_replicated} of {metadata.num_logical_experts} experts with "
+                f"two copies",
+            )
+        _note_balanced_replica_layer(
+            placed=True, layer_id=self.layer_id, num_experts=self.num_experts
+        )
+        return table, scratch, slots_per_rank
 
     def _build_local_expert_mapping(self) -> torch.Tensor:
         # Global expert id -> local slot, -1 for experts held elsewhere;
@@ -182,6 +280,35 @@ class StandardDispatcher(BaseDispatcher):
                 device="cpu",
             )
         return mapping
+
+    def _local_topk_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        if self.balanced_replicas is not None:
+            table, scratch, slots_per_rank = self.balanced_replicas
+            bounds = (
+                get_dp_pad_row_bounds(topk_ids.shape[0]) if _MASK_DP_PAD_MOE else None
+            )
+            dp_real_rows, dp_slot_rows = bounds if bounds is not None else (None, 0)
+            return map_balanced_topk_ids(
+                topk_ids.contiguous(),
+                table,
+                scratch,
+                ep_rank=self.moe_ep_rank,
+                slots_per_rank=slots_per_rank,
+                dp_real_rows=dp_real_rows,
+                dp_slot_rows=dp_slot_rows,
+            )
+        if not (_MASK_DP_PAD_MOE and _is_cuda):
+            return _map_topk_ids_to_local_experts(topk_ids, self.local_expert_mapping)
+        # DP-attention MAX_LEN pad rows carry stale tokens whose routes would pull
+        # extra experts into the grouped GEMM; -1 drops them (zero MoE output).
+        bounds = get_dp_pad_row_bounds(topk_ids.shape[0])
+        dp_real_rows, dp_slot_rows = bounds if bounds is not None else (None, 0)
+        return map_local_topk_ids(
+            topk_ids.contiguous(),
+            self.local_expert_mapping,
+            dp_real_rows=dp_real_rows,
+            dp_slot_rows=dp_slot_rows,
+        )
 
     def dispatch(
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
@@ -259,6 +386,7 @@ class StandardDispatcher(BaseDispatcher):
             and self.local_expert_mapping is None
         ):
             self.local_expert_mapping = self._build_local_expert_mapping()
+            self.balanced_replicas = self._build_balanced_replicas()
 
         if self.local_expert_mapping is not None and not self.skip_local_expert_mapping:
             if self.use_aiter_moe_runner and self.expert_mask_gpu is None:
@@ -272,18 +400,9 @@ class StandardDispatcher(BaseDispatcher):
                 )
             elif not self.use_aiter_moe_runner:
                 if TopKOutputChecker.format_is_standard(topk_output):
-                    topk_ids_local = _map_topk_ids_to_local_experts(
-                        topk_output.topk_ids, self.local_expert_mapping
+                    topk_output = topk_output._replace(
+                        topk_ids=self._local_topk_ids(topk_output.topk_ids)
                     )
-                    # Drop dp-attention MAX_LEN pad rows from the dispatch:
-                    # pad rows carry stale hidden through the router and
-                    # their expert outputs are discarded downstream — pure
-                    # wasted compute (and a masked-grouped-GEMM workspace
-                    # blow-up when they collide on the same top-k). -1 is the
-                    # drop sentinel both the triton and deep_gemm runners honor.
-                    if _MASK_DP_PAD_MOE and is_dp_max_padding():
-                        mask_dp_pad_moe_topk_ids(topk_ids_local)
-                    topk_output = topk_output._replace(topk_ids=topk_ids_local)
 
         return StandardDispatchOutput(
             hidden_states=hidden_states,

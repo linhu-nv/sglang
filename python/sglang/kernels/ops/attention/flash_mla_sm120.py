@@ -476,10 +476,138 @@ def _page_mark_kernel(
     tl.store(mask_ptr + page, tl.full((BLOCK,), 1, tl.int8), mask=keep)
 
 
+# Distinct source pages of a row that get their own program; the last slot also
+# copies any further ones. A 128-token SWA window spans at most 2 pages of 256.
+_TOUCHED_SLOTS = 2
+
+
+@triton.jit
+def _page_split_touched_kernel(
+    src_ptr,
+    dst_ptr,
+    idx_ptr,
+    idx_row_stride,
+    width,
+    src_stride0: tl.constexpr,
+    dst_stride0: tl.constexpr,
+    DATA_PER_SUB: tl.constexpr,
+    SCALE_PER_SUB: tl.constexpr,
+    SRC_SCALE_OFF: tl.constexpr,
+    DST_SCALE_OFF: tl.constexpr,
+    SRC_PBS: tl.constexpr,
+    RATIO: tl.constexpr,
+    NUM_SLOTS: tl.constexpr,
+    WIDTH_BLOCK: tl.constexpr,
+    DATA_BLOCK: tl.constexpr,
+    SCALE_BLOCK: tl.constexpr,
+):
+    """``_page_split_kernel`` over the source pages that rows of token indices
+    (-1 = invalid) reference, without a pool-sized mask or grid.
+
+    Program (row, slot, sub) copies sub-page ``sub`` of the row's ``slot``-th
+    smallest distinct page (the last slot also every larger one) unless the
+    previous row references that page too. The first row of every run of rows
+    sharing a page copies it, so each referenced page is copied, mostly once;
+    a page shared by non-adjacent rows is copied again with the same bytes.
+    """
+    row = tl.program_id(0)
+    slot = tl.program_id(1)
+    sub = tl.program_id(2)
+    NO_PAGE: tl.constexpr = 2147483647
+
+    cols = tl.arange(0, WIDTH_BLOCK)
+    in_row = cols < width
+    tok = tl.load(idx_ptr + row * idx_row_stride + cols, mask=in_row, other=-1)
+    pages = tl.where(tok >= 0, tok // SRC_PBS, NO_PAGE)
+    prev_tok = tl.load(
+        idx_ptr + (row - 1) * idx_row_stride + cols,
+        mask=in_row & (row > 0),
+        other=-1,
+    )
+    # -1 never equals a referenced page.
+    prev_pages = tl.where(prev_tok >= 0, prev_tok // SRC_PBS, -1)
+
+    page = tl.min(pages, axis=0)
+    for k in tl.static_range(1, NUM_SLOTS):
+        later = tl.min(tl.where(pages > page, pages, NO_PAGE), axis=0)
+        page = tl.where(slot >= k, later, page)
+
+    # All layout strides/offsets are 8-byte aligned (asserted at the call
+    # site); one masked load per region keeps the whole sub-page in flight.
+    src_u64 = src_ptr.to(tl.pointer_type(tl.uint64))
+    dst_u64 = dst_ptr.to(tl.pointer_type(tl.uint64))
+    DATA_U64: tl.constexpr = DATA_PER_SUB // 8
+    SCALE_U64: tl.constexpr = SCALE_PER_SUB // 8
+    d = tl.arange(0, DATA_BLOCK)
+    d_mask = d < DATA_U64
+    s = tl.arange(0, SCALE_BLOCK)
+    s_mask = s < SCALE_U64
+    is_last_slot = slot == NUM_SLOTS - 1
+    while page != NO_PAGE:
+        shared = tl.max((prev_pages == page).to(tl.int32), axis=0)
+        if shared == 0:
+            page64 = page.to(tl.int64)
+            src_base = src_u64 + page64 * (src_stride0 // 8)
+            dst_base = dst_u64 + (page64 * RATIO + sub) * (dst_stride0 // 8)
+            data = tl.load(src_base + sub * DATA_U64 + d, mask=d_mask)
+            scale = tl.load(
+                src_base + SRC_SCALE_OFF // 8 + sub * SCALE_U64 + s, mask=s_mask
+            )
+            tl.store(dst_base + d, data, mask=d_mask)
+            tl.store(dst_base + DST_SCALE_OFF // 8 + s, scale, mask=s_mask)
+        later = tl.min(tl.where(pages > page, pages, NO_PAGE), axis=0)
+        page = tl.where(is_last_slot, later, NO_PAGE)
+
+
+_COMPACT_SWA_PAGE_SPLIT = envs.SGLANG_OPT_SM120_COMPACT_SWA_PAGE_SPLIT.get()
+
+
+def _split_touched_rows(
+    src_2d: torch.Tensor,
+    src_stride0: int,
+    out: torch.Tensor,
+    touched_indices: torch.Tensor,
+    src_pbs: int,
+) -> None:
+    """Copy the pages ``touched_indices`` ([rows, width] token indices, -1 =
+    invalid) reference: the pages the masked split copies, nothing else."""
+    idx = touched_indices
+    if idx.dtype != torch.int32:
+        idx = idx.to(torch.int32)
+    if idx.stride(-1) != 1:
+        idx = idx.contiguous()
+    rows, width = idx.shape
+    ratio = src_pbs // _PBS_DST
+    data_u64 = _PBS_DST * _NOPE_ROPE_STRIDE // 8
+    scale_u64 = _PBS_DST * _SCALE_STRIDE // 8
+    _page_split_touched_kernel[(rows, _TOUCHED_SLOTS, ratio)](
+        src_2d,
+        out,
+        idx,
+        idx.stride(0),
+        width,
+        src_stride0,
+        _BYTES_PER_DST_PAGE_PADDED,
+        _PBS_DST * _NOPE_ROPE_STRIDE,  # DATA_PER_SUB = 36864
+        _PBS_DST * _SCALE_STRIDE,  # SCALE_PER_SUB = 512
+        src_pbs * _NOPE_ROPE_STRIDE,  # SRC_SCALE_OFF = 147456
+        _PBS_DST * _NOPE_ROPE_STRIDE,  # DST_SCALE_OFF = 36864
+        src_pbs,  # SRC_PBS
+        ratio,  # RATIO = 4
+        _TOUCHED_SLOTS,
+        triton.next_power_of_2(width),
+        triton.next_power_of_2(data_u64),
+        triton.next_power_of_2(scale_u64),
+        num_warps=8,
+    )
+
+
 def _split_kv_pages_to_64(
     kv_u8: torch.Tensor,
     src_pbs: int,
     touched_indices: Optional[torch.Tensor] = None,
+    *,
+    compact: Optional[bool] = None,
 ) -> torch.Tensor:
     """Split pbs=N footer-format pages into pbs=64 footer-format pages.
 
@@ -489,6 +617,10 @@ def _split_kv_pages_to_64(
     pool on every decode step (only ~2*batch pages are touched vs the full
     pool). The output buffer is persistent and reused across steps; untouched
     dst pages simply retain their (unreferenced) stale data.
+
+    ``compact`` (default ``SGLANG_OPT_SM120_COMPACT_SWA_PAGE_SPLIT``) copies the
+    same pages of a decode-sized [rows <= 64, width] index tensor with
+    ``_page_split_touched_kernel`` instead of the mask, mark and pool-wide grid.
     """
     assert src_pbs % _PBS_DST == 0 and src_pbs >= _PBS_DST
     if src_pbs == _PBS_DST:
@@ -527,7 +659,19 @@ def _split_kv_pages_to_64(
     else:
         src_stride0 = src_2d.stride(0)
 
+    if compact is None:
+        compact = _COMPACT_SWA_PAGE_SPLIT
     use_mask = touched_indices is not None and touched_indices.numel() > 0
+    if (
+        compact
+        and use_mask
+        and touched_indices.dim() == 2
+        and touched_indices.shape[0] <= SM120_DECODE_MAX_TOKENS
+    ):
+        assert src_stride0 % 8 == 0 and _BYTES_PER_DST_PAGE_PADDED % 8 == 0
+        _split_touched_rows(src_2d, src_stride0, out, touched_indices, src_pbs)
+        return _split_pages_view(out)
+
     mask_ptr = src_2d  # dummy, never dereferenced when HAS_MASK is False
     if use_mask:
         # Persistent per-device int8 mask, zeroed each call (cheap memset,
@@ -575,9 +719,14 @@ def _split_kv_pages_to_64(
         use_mask,  # HAS_MASK
     )
 
+    return _split_pages_view(out)
+
+
+def _split_pages_view(out: torch.Tensor) -> torch.Tensor:
+    """[num_dst_pages, 37440] u8 split buffer as (pages, 64, 1, 584) tokens."""
     bpt = _NOPE_ROPE_STRIDE + _SCALE_STRIDE  # 584
     return out.as_strided(
-        (num_dst_pages, _PBS_DST, 1, bpt),
+        (out.shape[0], _PBS_DST, 1, bpt),
         (_BYTES_PER_DST_PAGE_PADDED, bpt, bpt, 1),
     )
 

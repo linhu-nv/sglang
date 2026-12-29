@@ -282,7 +282,9 @@ class DSparkAttention(MqaAttentionBase):
                 device=hidden_states.device,
             )
         elif self.n_local_heads < _PAD_NUM_HEADS:
-            q_padded = hidden_states.new_empty(
+            # V4.1 decode kernels read every padded head, so the pad must be zero,
+            # as in the target's DeepseekV4 _zero_padded_q.
+            q_padded = hidden_states.new_zeros(
                 hidden_states.shape[0], _PAD_NUM_HEADS, self.head_dim
             )
             q_out = q_padded[:, : self.n_local_heads, :]

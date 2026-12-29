@@ -133,6 +133,28 @@ register_kernel(
     )
 )
 
+# Global -> local expert ids fused with the DP-attention MAX_LEN pad-row drop; one
+# launch replaces the torch map's four.
+register_kernel(
+    KernelSpec(
+        op="moe.map_local_topk_ids",
+        backend=KernelBackend.KDA,
+        target="sglang.kernels.kda_kernels.moe_local_topk_ids_triton:map_local_topk_ids",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+# Logical -> local expert ids over two-copy replicas (EP4, no a2a): one launch that
+# also picks, per step, which copy computes each present expert.
+register_kernel(
+    KernelSpec(
+        op="moe.map_balanced_topk_ids",
+        backend=KernelBackend.KDA,
+        target="sglang.kernels.kda_kernels.moe_balanced_topk_ids_triton:map_balanced_topk_ids",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 
 def moe_align_block_size(
     topk_ids: torch.Tensor,
@@ -190,7 +212,47 @@ def topk_softmax(
     )
 
 
-__all__ = ["moe_align_block_size", "topk_softmax"]
+def map_local_topk_ids(
+    topk_ids: torch.Tensor,
+    local_expert_mapping: torch.Tensor,
+    dp_real_rows: Optional[torch.Tensor] = None,
+    dp_slot_rows: int = 0,
+) -> torch.Tensor:
+    """Local expert slots of ``topk_ids`` (``-1`` = dropped); with ``dp_real_rows``,
+    also drop each DP slot's rows past its real count."""
+    return get_kernel("moe.map_local_topk_ids", KernelBackend.KDA)(
+        topk_ids, local_expert_mapping, dp_real_rows, dp_slot_rows
+    )
+
+
+def map_balanced_topk_ids(
+    topk_ids: torch.Tensor,
+    replica_table: torch.Tensor,
+    scratch: torch.Tensor,
+    ep_rank: int,
+    slots_per_rank: int,
+    dp_real_rows: Optional[torch.Tensor] = None,
+    dp_slot_rows: int = 0,
+) -> torch.Tensor:
+    """Local slots of logical ``topk_ids`` under balanced two-copy replicas (``-1`` =
+    computed on another rank or dropped); every EP rank makes the same choice."""
+    return get_kernel("moe.map_balanced_topk_ids", KernelBackend.KDA)(
+        topk_ids,
+        replica_table,
+        scratch,
+        ep_rank,
+        slots_per_rank,
+        dp_real_rows,
+        dp_slot_rows,
+    )
+
+
+__all__ = [
+    "map_balanced_topk_ids",
+    "map_local_topk_ids",
+    "moe_align_block_size",
+    "topk_softmax",
+]
 
 
 # Triton kernels migrated from srt/layers/moe (RFC #29630, Phase 2.5);

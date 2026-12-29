@@ -73,9 +73,23 @@ class ReplicatedParallelGroup(msgspec.Struct, frozen=True):
             raise ValueError("replica_size must be a positive integer")
 
 
+class WeightSlice(msgspec.Struct, frozen=True):
+    """Own slice ``index`` of the partitioned axis cut into ``num_slices`` equal
+    slices. Ranks may own slices of different widths, so the layer runs no
+    collective and its caller sums the partial outputs."""
+
+    index: int
+    num_slices: int
+
+    def __post_init__(self):
+        if not 0 <= self.index < self.num_slices:
+            raise ValueError(f"slice {self.index} is not one of {self.num_slices}")
+
+
 LinearParallelGroup = (
     Literal["tp", "attn_tp", "replicated", "shared_experts_tp"]
     | ReplicatedParallelGroup
+    | WeightSlice
 )
 
 
@@ -119,6 +133,8 @@ def _resolve_linear_group(
                 raise ValueError("Cannot replicate a size-one group")
             return None
         return _ReplicatedGroup(group, parallel_group.replica_size)
+    if isinstance(parallel_group, WeightSlice):
+        return _LogicalGroup(parallel_group.index, parallel_group.num_slices)
     if parallel_group == "replicated":
         return None
     name = "tp" if parallel_group is None else parallel_group
@@ -472,6 +488,8 @@ class ColumnParallelLinear(LinearBase):
         skip_block_quant_check: bool = False,
         parallel_group: Optional[LinearParallelGroup] = None,
     ):
+        if isinstance(parallel_group, WeightSlice) and gather_output:
+            raise ValueError("a WeightSlice layer cannot gather its output")
         # Bind the selected group before quantization creates weight loaders.
         self.tp_group = tp_group
         self.parallel_group = parallel_group
@@ -1614,6 +1632,8 @@ class RowParallelLinear(LinearBase):
         parallel_group: Optional[LinearParallelGroup] = None,
         skip_block_quant_check: bool = False,
     ):
+        if isinstance(parallel_group, WeightSlice) and reduce_results:
+            raise ValueError("a WeightSlice layer cannot reduce its output")
         self.tp_group = _resolve_linear_group(parallel_group)
         self.parallel_group = parallel_group
         quant_config = None if _disable_hip_linear_quant else quant_config

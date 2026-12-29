@@ -19,7 +19,8 @@ worker's one RejectionNoise, whose device step counter a replay advances like an
 call. The DSPARK_ACCEPT_SAMPLE broadcast stays in
 the region (pynccl inside the graph), so TP ranks agree as in the eager path. With the
 deferred draft KV store, the verify graph already joined this step's projection, so
-the region stages the stores from it.
+the region stages the stores from it. With accept stats, TP rank 0's region also adds
+its block-verification sums (padded rows skipped), and run() counts every step.
 
 The caller routes only all-sampled steps without top-k / top-p, logit adjustments or
 grammar; everything else keeps the eager accept. Under SGLANG_SIMULATE_ACC_LEN the region
@@ -39,6 +40,10 @@ import torch
 
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import RejectionNoise
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.speculative.dspark_components.dspark_accept_stats import (
+    AcceptPath,
+    DsparkAcceptStats,
+)
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     AcceptOuts,
@@ -46,6 +51,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     StaticVerifyIO,
     accept_draft_tokens,
     build_accept_outs,
+    unsharded_sampled_accept_path,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 
@@ -74,10 +80,15 @@ def sampling_accept_commit_lens(
     tp_sync: SpecTpSync,
     block_verification: bool,
     rejection_noise: Optional[RejectionNoise],
+    accept_stats: Optional[DsparkAcceptStats] = None,
 ) -> Optional[torch.Tensor]:
     """The eager sampling accept and finalize into the epilogue's static buffers;
     returns the gated commit lengths when ``gated``."""
     bs, stride = io.candidates.shape
+    stats_sink = None
+    if accept_stats is not None and accept_stats.collects_block_verify:
+        # Padded graph rows have verify length 0 (begin_static_step).
+        stats_sink = accept_stats.block_verify_sink(verify_lens == 0)
     params = draft_sampler.params
     draft_tokens = io.candidates[:, 1:]
     draft_block = DraftBlockResult(
@@ -100,6 +111,7 @@ def sampling_accept_commit_lens(
         verify_num_draft_tokens=stride,
         block_verification=block_verification,
         rejection_noise=rejection_noise,
+        stats_sink=stats_sink,
     )
     bonus_logits = io.logits
     if epilogue.simulated_correct_len is not None:
@@ -141,12 +153,21 @@ class DsparkSamplingAcceptGraph:
         block_verification: bool,
         device,
         rejection_noise: Optional[RejectionNoise] = None,
+        accept_stats: Optional[DsparkAcceptStats] = None,
     ) -> None:
         self._epilogue = epilogue
         self._resolve_draft_sampler = resolve_draft_sampler
         self._tp_sync = tp_sync
         self._block_verification = block_verification
         self._rejection_noise = rejection_noise
+        self._accept_stats = accept_stats
+        # Routed batches are all sampled without top-k / top-p (the only fields read
+        # here), and the region's DraftBlockResult has no vocab shard.
+        self._accept_path: AcceptPath = unsharded_sampled_accept_path(
+            sampling_info=GraphSamplingInfo(temperatures=torch.empty(0)),
+            rejection_noise=rejection_noise,
+            block_verification=block_verification,
+        )
         # The region always commits; padded rows are gated by verify_lens.
         self._gate = torch.ones((1,), dtype=torch.int32, device=device)
         self._graphs: dict[Hashable, torch.cuda.CUDAGraph] = {}
@@ -193,27 +214,34 @@ class DsparkSamplingAcceptGraph:
                 tp_sync=self._tp_sync,
                 block_verification=self._block_verification,
                 rejection_noise=self._rejection_noise,
+                accept_stats=self._accept_stats,
             ),
             gate=self._gate,
             kv_projected=True,
         )
         self.committed_engram = epilogue.engram_history() is not None
-        self._run(key, region)
+        replayed = self._run(key, region)
+        if self._accept_stats is not None:
+            self._accept_stats.record_region_step(
+                path=self._accept_path, bs=bs, replayed=replayed
+            )
         return epilogue.read_accept(bs)
 
-    def _run(self, key: Hashable, region: Callable[[], object]) -> None:
+    def _run(self, key: Hashable, region: Callable[[], object]) -> bool:
+        """Runs this step's region; returns whether a CUDA graph replayed it."""
         graph = self._graphs.get(key)
         if graph is None:
             if key not in self._warmed_up:
                 if len(self._warmed_up) < self.MAX_GRAPHS:
                     self._warmed_up.add(key)
                 region()
-                return
+                return False
             graph = self._capture(key, region)
             if graph is None:
-                return
+                return False
         graph.replay()
         self.num_replays += 1
+        return True
 
     def _capture(
         self, key: Hashable, region: Callable[[], object]

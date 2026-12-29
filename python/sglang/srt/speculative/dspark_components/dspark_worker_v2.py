@@ -74,6 +74,9 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
     dp_global_verify_tier_num_tokens,
     idle_ragged_layout,
 )
+from sglang.srt.speculative.dspark_components.dspark_accept_stats import (
+    DsparkAcceptStats,
+)
 from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
 )
@@ -170,6 +173,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     _sampling_accept_graph = None
     _rejection_noise = None
+    _accept_stats = None
     _sim_draw_ahead = False
     num_sim_draws_ahead = 0
     _prepare_inputs_once = False
@@ -408,6 +412,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._verify_epilogue = None
         self._deferred_draft_kv: Optional[DeferredDraftKVStore] = None
         self._sampling_accept_graph: Optional[DsparkSamplingAcceptGraph] = None
+        self._accept_stats = self._build_accept_stats()
         # Counter-based draws from the server seed: every TP rank draws the same coins,
         # so no accept broadcast is needed.
         self._rejection_noise = (
@@ -508,6 +513,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     block_verification=get_spec().speculative_use_block_verification,
                     device=self.device,
                     rejection_noise=self._rejection_noise,
+                    accept_stats=self._accept_stats,
                 )
 
         self._simulate_acc_greedy = (
@@ -543,6 +549,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulated_correct_len=self._simulated_correct_len,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
+            accept_stats=self._accept_stats,
         )
 
         self._forced_budget_frac: Optional[float] = None
@@ -572,6 +579,17 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)
+
+    def _build_accept_stats(self) -> Optional[DsparkAcceptStats]:
+        log_interval = envs.SGLANG_DSPARK_ACCEPT_PATH_LOG_INTERVAL.get()
+        if log_interval <= 0:
+            return None
+        return DsparkAcceptStats(
+            gamma=self.gamma,
+            log_interval=log_interval,
+            log_enabled=get_parallel().tp_rank == 0,
+            device=self.device,
+        )
 
     def _on_prefill_target_hidden(self, batch, target_hidden):
         pass
@@ -777,7 +795,15 @@ class DSparkWorkerV2(BaseSpecWorker):
     def block_accept_estimate_log_suffix(self) -> Optional[str]:
         if not self._hosts_draft:
             return None
-        return self._observers.block_accept_estimate_log_suffix()
+        suffixes = [
+            self._observers.block_accept_estimate_log_suffix(),
+            (
+                None
+                if self._accept_stats is None
+                else self._accept_stats.decode_log_suffix()
+            ),
+        ]
+        return ", ".join(suffix for suffix in suffixes if suffix) or None
 
     def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
         if not self._hosts_draft:

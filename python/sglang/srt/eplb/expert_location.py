@@ -25,6 +25,7 @@ import torch
 import torch.distributed
 import torch.nn.functional as F
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
@@ -131,6 +132,18 @@ class ExpertLocationMetadata:
         num_logical_experts = model_config_for_expert_location.num_logical_experts
 
         base_num_physical_experts = common["base_num_physical_experts"]
+        if envs.SGLANG_OPT_EP_BALANCED_REPLICAS.get():
+            row = balanced_replica_physical_to_logical(
+                num_logical_experts=num_logical_experts,
+                ep_size=common["ep_size"],
+                num_redundant_experts=base_num_physical_experts - num_logical_experts,
+            )
+            assert len(row) == num_physical_experts
+            return ExpertLocationMetadata.init_by_mapping(
+                model_config,
+                physical_to_logical_map=torch.tensor(row).repeat(num_layers, 1),
+                moe_ep_rank=moe_ep_rank,
+            )
         physical_to_logical_map = (
             torch.arange(0, base_num_physical_experts).repeat(num_layers, 1)
             % num_logical_experts
@@ -534,6 +547,44 @@ def set_global_expert_location_metadata(value, allow_overwrite=False):
     if not allow_overwrite:
         assert resources.expert_location_metadata is None
     resources.expert_location_metadata = value
+
+
+def balanced_replica_physical_to_logical(
+    num_logical_experts: int, ep_size: int, num_redundant_experts: int
+) -> List[int]:
+    """One layer's "home + spread" physical -> logical map for balanced replicas.
+
+    Rank g's slots hold its home experts g*H .. g*H+H-1 in order, then per experts
+    from each other rank h in (g+1, g+2, ...) order, starting at h's local offset
+    ((g - h - 1) mod ep_size) * per. Every expert ends with one copy, or two copies
+    on two different ranks.
+    """
+    home, rem = divmod(num_logical_experts, ep_size)
+    per, rem_r = divmod(num_redundant_experts, ep_size * (ep_size - 1))
+    if (
+        get_exec().moe.moe_a2a_backend != "none"
+        or get_exec().moe.ep_dispatch_algorithm is not None
+        or get_exec().moe.enable_eplb
+        or ep_size != 4
+        or rem
+        or rem_r
+        or per == 0
+        or per * (ep_size - 1) > home
+    ):
+        raise ValueError(
+            "SGLANG_OPT_EP_BALANCED_REPLICAS needs EP size 4, --moe-a2a-backend none, "
+            "no --ep-dispatch-algorithm / --enable-eplb, and --ep-num-redundant-experts "
+            f"a positive multiple of 12 up to 3/4 of the logical experts; got ep_size="
+            f"{ep_size}, {num_logical_experts} logical, {num_redundant_experts} redundant"
+        )
+    row = []
+    for g in range(ep_size):
+        row += range(g * home, (g + 1) * home)
+        for step in range(1, ep_size):
+            h = (g + step) % ep_size
+            offset = h * home + ((g - h - 1) % ep_size) * per
+            row += range(offset, offset + per)
+    return row
 
 
 def append_trivial_expert_slots(

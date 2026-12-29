@@ -581,6 +581,9 @@ class Envs:
     SGLANG_DSPARK_STS_COLLECT_PATH = EnvStr("")
     SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH = EnvStr("")
     SGLANG_DSPARK_BLOCK_ACCEPT_ONLINE_INTERVAL = EnvInt(0)
+    # Verify steps between rank-0 logs of the accept-path counts (and, under block
+    # verification, realized vs token-wise expected accepts); 0 turns both off.
+    SGLANG_DSPARK_ACCEPT_PATH_LOG_INTERVAL = EnvInt(2000)
     SGLANG_DSPARK_ENABLE_SPS_RECORD = EnvBool(False)
     SGLANG_DSPARK_FP32_LM_HEAD = EnvBool(False)
     # Argmax every draft row, sampling requests included, accepted as a one-hot
@@ -894,6 +897,9 @@ class Envs:
     SGLANG_SYNC_TOKEN_IDS_ACROSS_TP = EnvBool(False)
     SGLANG_ENABLE_COLOCATED_BATCH_GEN = EnvBool(False)
     SGLANG_SHARED_EXPERT_TP1 = EnvBool(False)
+    # Under attention TP, split a TP-sharded shared expert at 128-wide blocks when
+    # the even split is not (2304 over TP8 is 288), so every rank keeps K % 128 == 0.
+    SGLANG_OPT_SHARED_EXPERT_BLOCK_SHARD = EnvBool(False)
     # Replicate the input embedding across TP ranks instead of sharding it
     # along the vocab dimension (saves an all-reduce/all-gather in the embed
     # lookup at the cost of replicated embedding weights). Drives both the
@@ -1506,6 +1512,10 @@ class Envs:
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page
     # layout. The scheduler continues to allocate 256-token logical pages.
     SGLANG_OPT_SM120_DIRECT_SWA_KV = EnvBool(False)
+    # Split the SWA pages a decode/verify call (<= 64 rows) references for
+    # FlashInfer's SM120 reader with one row-indexed kernel instead of a pool
+    # memset, page mark and full-pool split grid. Same bytes, same buffer.
+    SGLANG_OPT_SM120_COMPACT_SWA_PAGE_SPLIT = EnvBool(False)
     # SM120 (RTX 6000D) DeepSeek-V4.1 decode optimizations (all opt-in).
     # Persistent PCIe FP8 two-shot all_gather / reduce_scatter via b12x.
     SGLANG_OPT_SM120_B12X_TWOSHOT = EnvBool(False)
@@ -1604,12 +1614,14 @@ class Envs:
     # Wide-DP eager prefill uses compact routing storage; masked storage scales
     # with num_local_experts and can OOM on skewed batches.
     SGLANG_OPT_DG_COMPACT_EAGER = EnvBool(False)
-    # Drop dp-attention MAX_LEN pad rows from MoE dispatch (StandardDispatcher
-    # post-translation topk_ids -> -1): pad rows otherwise run the router on
-    # stale hidden values and burn expert compute whose outputs are discarded;
-    # colliding pad top-ks also inflate the DeepGEMM masked-GEMM workspace to
-    # OOM at saturation.  Capture-safe (reads only global_num_tokens_gpu).
+    # Drop dp-attention MAX_LEN pad rows from StandardDispatcher MoE dispatch (local
+    # topk ids -> -1) in decode CUDA graphs, which read per-rank real rows the runner
+    # writes before each replay (runner_utils/dp_real_rows.py); eager keeps every row.
     SGLANG_OPT_MASK_DP_PAD_MOE = EnvBool(False)
+    # With --ep-num-redundant-experts and no a2a backend (EP4): place the replicas
+    # "home + spread" and pick, per layer and step, which copy computes each present
+    # expert so that every EP rank computes about the same number of distinct experts.
+    SGLANG_OPT_EP_BALANCED_REPLICAS = EnvBool(False)
     SGLANG_JIT_DEEPGEMM_PRECOMPILE = EnvBool(True)
     SGLANG_JIT_DEEPGEMM_FAST_WARMUP = EnvBool(False)
     SGLANG_IN_DEEPGEMM_PRECOMPILE_STAGE = EnvBool(False)
@@ -1835,6 +1847,9 @@ class Envs:
     # See docs/references/environment_variables.
     SGLANG_ENABLE_PCIE_IPC_ALLREDUCE = EnvBool(False)
     SGLANG_PCIE_IPC_MAX_NUMEL = EnvInt(0)
+    # Measure the PCIe-IPC launch tactics at startup on a dense decode-row
+    # ladder, even under --disable-flashinfer-autotune (which still covers GEMMs).
+    SGLANG_OPT_PCIE_IPC_TUNE_AT_START = EnvBool(False)
 
     # ===================================================================
     # RoPE cache

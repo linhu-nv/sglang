@@ -71,6 +71,15 @@ register_kernel(
     )
 )
 
+# Paired block-verification vs token-wise accept sums of a DSpark verify step.
+register_kernel(
+    KernelSpec(
+        op="speculative.dspark_block_verify_accept_stats",
+        backend=KernelBackend.KDA,
+        target="sglang.kernels.kda_kernels.dspark_accept_stats_triton:accumulate_block_verify_accept_stats",
+        capabilities=CUDA_ONLY,
+    )
+)
 register_kernel(
     KernelSpec(
         op="speculative.div_argmax",

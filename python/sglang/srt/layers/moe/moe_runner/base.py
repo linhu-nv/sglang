@@ -46,6 +46,9 @@ class MoeRunnerConfig:
     num_fused_shared_experts: Optional[int] = None
     params_dtype: Optional[torch.dtype] = None
     routing_method_type: Optional[RoutingMethodType] = None
+    # False for a layer loaded without the global expert placement (speculative
+    # drafts, DSV4 nextn); its experts sit contiguously per EP rank.
+    uses_expert_location: bool = True
 
     # None denotes a direct kernel with standard TopK and local expert IDs.
     runner_backend: Optional[MoeRunnerBackendLike] = None
