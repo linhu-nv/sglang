@@ -230,6 +230,8 @@ class PoolTransfer:
     group_pages: int = 0
     # Logical-page KV sharding: owner class of the first page; owners cycle.
     start_owner: Optional[int] = None
+    # Earlier pages in sequence order, excluded from the transfer itself.
+    prefix_keys: tuple[str, ...] = ()
 
     def __post_init__(self):
         self.name = host_pool_name(self.name)
