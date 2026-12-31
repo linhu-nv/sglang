@@ -247,6 +247,7 @@ class UnifiedCacheLinker(ABC):
     # like HiCacheStorage.publishes_kv_events. Fixed for the worker's lifetime.
     publishes_kv_events: bool = False
     requires_lookup_confirmation: bool = False
+    requires_prefix_keys: bool = False
 
     def set_request_context(
         self, handle: CacheRequestHandle, kv_hints: KvHintsEnvelope | None
@@ -876,6 +877,11 @@ class UnifiedCacheLinkerWrapper:
         # the allocations to undo before falling back to recompute. The result
         # depends on the transfers alone, so every rank takes the same branch.
         try:
+            if device_hit_len and self.cache_linker.requires_prefix_keys:
+                core = cache.tree_core
+                prefix = core.get_prefix_hash_values(req.last_node)
+                prefix.extend(core.get_hash_values(req.last_node))
+                full_transfer.prefix_keys = tuple(prefix)
             queued = self.cache_linker.load(
                 req.rid, [transfer for _, transfer in component_transfers]
             )
@@ -1005,6 +1011,16 @@ class UnifiedCacheLinkerWrapper:
                 transfers = self._drop_offload_skip_prefix(node_id, transfers)
                 if transfers is None:
                     continue
+            if self.cache_linker.requires_prefix_keys:
+                core = self.cache.tree_core
+                for transfer in transfers:
+                    if transfer.name != PoolName.KV:
+                        continue
+                    prefix = core.get_prefix_hash_values(node_id)
+                    if self.offload_skip_prefix_len:
+                        hashes = core.get_hash_values(node_id)
+                        prefix.extend(hashes[: -len(transfer.keys)])
+                    transfer.prefix_keys = tuple(prefix)
             self._offload_node(node_id, transfers)
 
     @contextmanager

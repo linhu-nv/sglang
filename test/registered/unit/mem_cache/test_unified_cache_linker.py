@@ -1120,6 +1120,7 @@ class TestUnifiedCacheLinkerPythonBackend(
         self.cfg = cfg
         cache, allocator, req_pool = build_fixture(cfg)
         linker = _InMemoryUnifiedCacheLinker()
+        linker.requires_prefix_keys = True
         cache.init_cache_linker(linker)
         tokens = list(range(1, 9))
 
@@ -1128,7 +1129,9 @@ class TestUnifiedCacheLinkerPythonBackend(
         self.assertEqual(cache.linker.offload_skip_prefix_len, 0)
         (kv_offload,) = linker.offload_calls[0]
         node = inserted.last_device_node
-        self.assertEqual(kv_offload.keys, cache.tree_core.get_hash_values(node)[2:])
+        hashes = cache.tree_core.get_hash_values(node)
+        self.assertEqual(kv_offload.prefix_keys, tuple(hashes[:2]))
+        self.assertEqual(kv_offload.keys, hashes[2:])
         self.assertTrue(
             torch.equal(
                 kv_offload.device_indices,
@@ -1299,8 +1302,10 @@ class TestUnifiedCacheLinkerPythonBackend(
 
         consumer, consumer_allocator, consumer_req_pool = build_fixture(cfg)
         consumer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
+        consumer_linker.requires_prefix_keys = True
         consumer.init_cache_linker(consumer_linker)
         consumer.write_through_threshold = sys.maxsize
+        self._insert(consumer, consumer_allocator, consumer_req_pool, tokens[:1])
         self._insert(consumer, consumer_allocator, consumer_req_pool, tokens[:2])
 
         req = self._make_req(consumer_req_pool)
@@ -1339,6 +1344,8 @@ class TestUnifiedCacheLinkerPythonBackend(
             for transfer in consumer_linker.queued_loads[req.rid]
         }
         self.assertEqual(set(load_by_pool), {PoolName.KV, PoolName.SWA})
+        self.assertEqual(load_by_pool[PoolName.KV].prefix_keys, tuple(all_keys[:2]))
+        self.assertFalse(load_by_pool[PoolName.SWA].prefix_keys)
         for transfer in load_by_pool.values():
             self.assertEqual(transfer.keys, all_keys[2:4])
         translated = consumer_allocator.id_spaces()[IdSpaceKind.SLIDING_WINDOW].ids(

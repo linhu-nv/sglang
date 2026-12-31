@@ -21,6 +21,8 @@ class PreparedTransfer:
     name: PoolName
     keys: tuple[bytes, ...]
     locations: tuple[int, ...]
+    # Logical page order before sharding or splitting into native copies.
+    sequence: tuple[bytes, ...]
 
 
 class KVCRLayout:
@@ -162,28 +164,29 @@ class KVCRLayout:
         )
         prepared = []
         for transfer in resolved:
-            storage_keys = tuple(transfer.keys)
+            entry = self.group.entry_map[transfer.name]
+            keys = tuple(self.encode_key(key, transfer.name) for key in transfer.keys)
+            sequence = keys
+            if entry.placement is not None:
+                # Interleaved pools transfer only this rank's pages.
+                source = next(t for t in transfers if t.name == entry.indices_from_pool)
+                sequence = tuple(
+                    self.encode_key(key, transfer.name) for key in source.keys
+                )
+            if transfer.prefix_keys:
+                prefix = tuple(
+                    self.encode_key(key, transfer.name) for key in transfer.prefix_keys
+                )
+                sequence = prefix + sequence
             locations = ()
             if transfer.host_indices is not None:
-                locations = tuple(
-                    self.group.entry_map[transfer.name].prepare_locations(
-                        transfer.host_indices
-                    )
-                )
-                if len(storage_keys) != len(locations):
+                locations = tuple(entry.prepare_locations(transfer.host_indices))
+                if len(keys) != len(locations):
                     raise ValueError(
-                        f"KVCR pool {transfer.name} has {len(storage_keys)} keys "
+                        f"KVCR pool {transfer.name} has {len(keys)} keys "
                         f"but {len(locations)} pages."
                     )
-            prepared.append(
-                PreparedTransfer(
-                    name=transfer.name,
-                    keys=tuple(
-                        self.encode_key(key, transfer.name) for key in storage_keys
-                    ),
-                    locations=locations,
-                )
-            )
+            prepared.append(PreparedTransfer(transfer.name, keys, locations, sequence))
         return tuple(prepared)
 
     def labels(self, name: PoolName, layers: Sequence[int] | None = None) -> tuple:

@@ -84,6 +84,7 @@ class _Offload:
     ready: TransferReady | None
     dependencies: tuple[_Load, ...]
     keys: set[bytes]
+    sequences: tuple[tuple[bytes, ...], ...] = ()
     work: object = None
     active: int = 0
     exhausted: bool = False
@@ -269,6 +270,7 @@ class _DrivenLoadCounter(LayerWiseLoadCounter):
 class KVCRDirectLinker(UnifiedCacheLinker):
     local_storage_medium = StorageMedium.CPU
     local_storage_ownership = "kvcr"
+    requires_prefix_keys = True
 
     def __init__(
         self,
@@ -1082,6 +1084,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         )
         with context:
             prepared = self.layout.prepare(list(transfers), allow_partial=True)
+        sequences = tuple(t.sequence for t in prepared)
         if self._shard:
             prepared = tuple(
                 replace(
@@ -1123,7 +1126,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         # Prepare before submitting: invalid pages cannot leave partial work.
         # _progress serializes chunks and acknowledges the whole offload only
         # after terminal completion, retaining all keys while DMA is uncertain.
-        return batches
+        return iter(batches), sequences
 
     def _fail_batch(self, batch, error, *, fatal=False):
         batch.error = error
@@ -1134,6 +1137,11 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             # Unblock the scheduler with a fatal error, not a reusable failed
             # load. Native registrations and private slots remain retained.
             batch.completion.set_exception(error)
+
+    def _align_sequences(self, sequences):
+        # Align once per pool after all copies land, using existing access times.
+        for keys in sequences:
+            self._runtime.client.align_sequence(list(keys))
 
     def _progress(self, submit_offloads=True):
         results = list(self._runtime.client.poll_completed())
@@ -1225,7 +1233,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 )
             )
         ):
-            batch = self._batches.popleft()
+            batch = self._batches[0]
             logger.debug(
                 "KVCR batch=%d drained_ms=%.3f success=%s",
                 batch.index,
@@ -1233,10 +1241,13 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 batch.error is None,
             )
             for load in batch.loads:
+                if batch.error is None:
+                    self._align_sequences(t.sequence for t in load.transfers)
                 self._release_claims(load.claims)
                 load.done, load.error = True, batch.error
                 del self._loads[load.rid]
             self._cleanup_scopes()
+            self._batches.popleft()
             batch.completion.set_result(batch.error is None)
         if self._offloads:
             task = self._offloads[0]
@@ -1247,7 +1258,9 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             if submit_offloads and not task.exhausted and not task.active:
                 if task.work is None:
                     try:
-                        task.work = iter(self._prepare_offload(task.transfers))
+                        task.work, task.sequences = self._prepare_offload(
+                            task.transfers
+                        )
                     except Exception:
                         logger.exception("KVCR offload preparation failed")
                         task.success, task.exhausted = False, True
@@ -1260,6 +1273,8 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                         self._operations[handle] = _Operation(task, set(blocks.keys))
                         task.active += 1
             if task.exhausted and not task.active:
+                if task.success:
+                    self._align_sequences(task.sequences)
                 self._completed_offloads.put((task.success, task.keys))
                 self._offloads.popleft()
 

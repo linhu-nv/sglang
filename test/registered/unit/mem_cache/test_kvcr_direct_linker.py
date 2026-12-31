@@ -75,6 +75,10 @@ class Client:
         self.fetch_handles = set()
         self.claims = set()
         self.fetch_data = {}
+        self.alignments = []
+
+    def align_sequence(self, ordered_keys):
+        self.alignments.append(ordered_keys)
 
     def submit_hint(self, hint, request_id=None):
         if not isinstance(hint, msgspec.Struct):
@@ -437,6 +441,7 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.client.complete(2)
         eventually(lambda: self.linker.num_completed_offloads() == 1)
         self.assertTrue(self.linker.pop_completed_offload())
+        self.assertCountEqual(self.client.alignments, [[key] for key in keys])
         self.assertCountEqual(self.linker.pop_storage_removals(), ["before", "before"])
         with patch.object(
             self.linker.layout, "prepare", side_effect=ValueError("bad indices")
@@ -574,11 +579,14 @@ class TestKVCRDirectLinker(CustomTestCase):
                     self.assertEqual(len(blocks), count)
                     self.assertTrue(all(len(refs) == 3 for refs in blocks.values()))
                     self.assertEqual(self.linker.num_completed_offloads(), 0)
+                    self.assertFalse(self.client.alignments)
                     seen.append(blocks)
                     self.client.complete(handle)
                 eventually(lambda: self.linker.num_completed_offloads() == 1)
                 self.assertTrue(self.linker.pop_completed_offload())
                 flattened = [key for blocks in seen for key in blocks]
+                self.assertEqual(self.client.alignments, [flattened])
+                self.client.alignments.clear()
                 self.assertEqual(len(flattened), len(set(flattened)))
                 self.assertEqual(
                     set(flattened),
@@ -610,6 +618,7 @@ class TestKVCRDirectLinker(CustomTestCase):
             self.assertFalse(self.linker.pop_completed_offload())
             self.assertEqual(len(self.client.calls), 2)
             self.assertFalse(self.linker._unacknowledged_keys)
+            self.assertFalse(self.client.alignments)
 
     def test_oversized_page_is_rejected_without_partial_piece_deposit(self):
         """An indivisible multi-piece page must never be silently split."""
@@ -1009,6 +1018,7 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.assertFalse(self.linker.pop_completed_offload())
         self.assertEqual(len(self.client.calls), 4)
         self.assertFalse(self.linker.finish_layer_wise_loading(index))
+        self.assertFalse(self.client.alignments)
 
     def test_layer_waits_drive_a_restore_on_the_forward_thread(self):
         self.linker.load("a", self.transfer(["a"]))
@@ -1045,7 +1055,9 @@ class TestKVCRDirectLinker(CustomTestCase):
             return deliver(blocks, request_id)
 
         self.client.deliver = capture
-        self.linker.load("a", self.transfer(["a", "b"]))
+        transfers = self.transfer(["a", "b"])
+        transfers[0].prefix_keys = ("root",)
+        self.linker.load("a", transfers)
         index = self.linker.start_layer_wise_loading()
         # Layers 0-1 and layer 2: one index per key, not a reference per piece.
         self.assertEqual(len(raw), 2)
@@ -1055,9 +1067,15 @@ class TestKVCRDirectLinker(CustomTestCase):
         counter.set_consumer(index)
         self.client.complete(1)
         counter.wait_until(1)
+        self.assertFalse(self.client.alignments)
         self.client.complete(2)
         counter.wait_until(2)
         self.assertTrue(self.linker.finish_layer_wise_loading(index))
+        encode = self.linker.layout.encode_key
+        self.assertEqual(
+            self.client.alignments,
+            [[encode(key, PoolName.KV) for key in ("root", "a", "b")]],
+        )
 
     def test_kvcr_wakes_the_poll_thread_unless_a_restore_is_driven(self):
         self.linker._wake.clear()
