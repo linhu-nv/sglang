@@ -121,9 +121,12 @@ class KVCRLayout:
             json.dumps(namespace, separators=(",", ":")).encode()
         ).hexdigest()
         self._key_prefix = f"sglang-kvcr-v1:{self.namespace}:".encode()
+        self._pool_prefix = {
+            name: self._key_prefix + f"{name}:".encode() for name in self._labels
+        }
 
     def encode_key(self, storage_hash: str, pool_name: PoolName) -> bytes:
-        return self._key_prefix + f"{pool_name}:{storage_hash}".encode()
+        return self._pool_prefix[pool_name] + storage_hash.encode()
 
     def decode_key(self, key: bytes) -> tuple[PoolName, str] | None:
         if not key.startswith(self._key_prefix):
@@ -166,13 +169,8 @@ class KVCRLayout:
         for transfer in resolved:
             entry = self.group.entry_map[transfer.name]
             keys = tuple(self.encode_key(key, transfer.name) for key in transfer.keys)
+            # TODO: For interleaved pools, build the sequence before rank filtering.
             sequence = keys
-            if entry.placement is not None:
-                # Interleaved pools transfer only this rank's pages.
-                source = next(t for t in transfers if t.name == entry.indices_from_pool)
-                sequence = tuple(
-                    self.encode_key(key, transfer.name) for key in source.keys
-                )
             if transfer.prefix_keys:
                 prefix = tuple(
                     self.encode_key(key, transfer.name) for key in transfer.prefix_keys

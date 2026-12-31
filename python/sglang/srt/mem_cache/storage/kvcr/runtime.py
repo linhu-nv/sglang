@@ -61,6 +61,7 @@ class KVCRRuntime:
             "nixl_port": 20500,
             "operation_timeout_ms": 1000,
             "abandon_timeout_ms": 5000,
+            "partial_delivery_grace_ms": 0,
             "startup_timeout_seconds": None,
             "enable_telemetry": False,
             "trailing_capacity_divisor": 1,
@@ -78,8 +79,9 @@ class KVCRRuntime:
             not isinstance(guard_socket, str) or not guard_socket
         ):
             raise ValueError("KVCR kvcr_service_socket_path must be a path or null")
-        if type(config["guard_index"]) is not int or config["guard_index"] < 0:
-            raise ValueError("KVCR guard_index must be a nonnegative integer")
+        for name in ("guard_index", "partial_delivery_grace_ms"):
+            if type(config[name]) is not int or config[name] < 0:
+                raise ValueError(f"KVCR {name} must be a nonnegative integer")
         if (
             not isinstance(config["compatibility_digest"], str)
             or not config["compatibility_digest"]
@@ -170,6 +172,7 @@ class KVCRRuntime:
                 nixl_listen_port=config["nixl_port"],
                 operation_timeout_ms=config["operation_timeout_ms"],
                 abandon_timeout_ms=config["abandon_timeout_ms"],
+                partial_delivery_grace_ms=config["partial_delivery_grace_ms"],
                 startup_timeout_seconds=config["startup_timeout_seconds"],
                 enable_telemetry=self._telemetry_enabled,
             )

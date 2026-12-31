@@ -1576,6 +1576,7 @@ class TestKVCRRuntime(CustomTestCase):
         self.assertFalse(runtime._buffers)
         self.assertFalse(runtime.process_local)
         self.assertFalse(runtime.client.config.enable_telemetry)
+        self.assertEqual(runtime.client.config.partial_delivery_grace_ms, 0)
         self.assertIsNone(runtime.client.config.startup_timeout_seconds)
         self.assertEqual(
             self.make_runtime(
@@ -1601,7 +1602,8 @@ class TestKVCRRuntime(CustomTestCase):
                 self.guard_error.__cause__ = cause
                 self.attempts.clear()
                 options = {} if cause else {"kvcr_service_socket_path": None}
-                runtime = self.make_runtime(**options)
+                runtime = self.make_runtime(partial_delivery_grace_ms=10, **options)
+                self.assertEqual(runtime.client.config.partial_delivery_grace_ms, 10)
                 self.assertTrue(runtime.process_local)
                 self.assertEqual(runtime.control_endpoint, "tcp://127.0.0.1:19502")
                 self.assertEqual(len(runtime._buffers), 2)
@@ -1773,6 +1775,8 @@ class TestKVCRRuntime(CustomTestCase):
             {"control_port": 65535},
             {"operation_timeout_ms": 0},
             {"abandon_timeout_ms": 1000},
+            {"partial_delivery_grace_ms": -1},
+            {"partial_delivery_grace_ms": True},
             {"kvcr_service_socket_path": ""},
             {"guard_index": -1},
             {"guard_index": True},

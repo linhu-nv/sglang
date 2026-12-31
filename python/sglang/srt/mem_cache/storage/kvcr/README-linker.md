@@ -109,6 +109,7 @@ Unknown option names fail startup.
 | `nixl_port` | `20500` | Base NIXL port; the global rank is added. |
 | `operation_timeout_ms` | `1000` | Deadline of one KVCR operation. |
 | `abandon_timeout_ms` | `5000` | Failure-reporting deadline; at least twice `operation_timeout_ms`. |
+| `partial_delivery_grace_ms` | `0` | On the source worker, protect DRAM pages from eviction for this many milliseconds after each successful partial peer delivery. Zero disables the grace period. |
 | `startup_timeout_seconds` | KVCR default | KVCR runtime startup deadline. |
 | `enable_telemetry` | `false` | Log KVCR timings, counters and state every five seconds and on close. |
 | `replicated_source_rank_routing` | `false` | Each destination rank reads from the same rank of the source worker. Requires rank-replicated pools, single-node CP1/PP1, and sources with the same attention-TP size and consecutive control ports. |
